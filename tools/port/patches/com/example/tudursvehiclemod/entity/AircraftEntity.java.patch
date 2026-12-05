@@ -1,0 +1,11 @@
+--- a/com/example/tudursvehiclemod/entity/AircraftEntity.java
++++ b/com/example/tudursvehiclemod/entity/AircraftEntity.java
+@@ -3649,7 +3649,7 @@
+ 		}
+ 		double change = wanted - this.appliedBellyOffset;
+ 		this.appliedBellyOffset = wanted;
+-		boolean moves = settled && this.isLocalInstanceAuthoritative() && (this.onGround() || this.tudursvehiclemod$isBellyLanded());
++		boolean moves = settled && this.isControlledByLocalInstance() && (this.onGround() || this.tudursvehiclemod$isBellyLanded());
+ 		this.setPos(this.getX(), this.getY() - (moves ? change : 0.0), this.getZ());
+ 	}
+ 

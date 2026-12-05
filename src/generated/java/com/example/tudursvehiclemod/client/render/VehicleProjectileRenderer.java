@@ -25,6 +25,9 @@ public class VehicleProjectileRenderer extends EntityRenderer<VehicleModelProjec
 	@Override
 	public boolean shouldRender(VehicleModelProjectileEntity entity, net.minecraft.client.renderer.culling.Frustum frustum,
 			double x, double y, double z) {
+		if (ProjectileGlowRenderer.alwaysRender(entity)) {
+			return true;
+		}
 		Boolean override = RenderDistanceHelper.tudursvehiclemod$overrideShouldRender(
 				entity.getX(), entity.getY(), entity.getZ(), x, y, z);
 		if (override != null) {
@@ -46,6 +49,8 @@ public class VehicleProjectileRenderer extends EntityRenderer<VehicleModelProjec
 	/** Keeps its Yarn name on purpose: addon mods built against the release (Yarn) jar call this typed method directly, e.g. super.updateRenderState(...) from their own renderer. In the release jar only the bridge method gets the intermediary name; this typed body stays "updateRenderState". The Mojang-named override above just forwards here. */
 	public void updateRenderState(VehicleModelProjectileEntity entity, VehicleProjectileRenderState state, float tickProgress) {
 		super.extractRenderState(entity, state, tickProgress);
+		// Just after firing, from the muzzle where this client shows the vehicle.
+		ProjectileLaunchCompensation.apply(entity, state, tickProgress);
 		state.model = entity.getBulletModel();
 		state.texture = entity.getBulletTexture();
 		state.scale = entity.getBulletScale();
@@ -54,6 +59,7 @@ public class VehicleProjectileRenderer extends EntityRenderer<VehicleModelProjec
 		state.light = this.getPackedLightCoords(entity, tickProgress);
 		// Per Readme_Weapon.txt's own BulletColor/BulletColorInWater doc.
 		state.tintColor = entity.tudursvehiclemod$getBulletColor();
+		ProjectileGlowRenderer.extract(entity, state.glow, state.x, state.y, state.z, tickProgress);
 	}
 
 	@Override
@@ -83,6 +89,7 @@ public class VehicleProjectileRenderer extends EntityRenderer<VehicleModelProjec
 			});
 			matrices.popPose();
 		}
+		ProjectileGlowRenderer.submit(state.glow, matrices, queue, cameraState);
 		super.submit(state, matrices, queue, cameraState);
 	}
 }

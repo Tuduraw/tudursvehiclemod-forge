@@ -1,8 +1,8 @@
 --- a/com/example/tudursvehiclemod/client/mixin/CameraMixin.java
 +++ b/com/example/tudursvehiclemod/client/mixin/CameraMixin.java
-@@ -27,9 +27,27 @@
- 	@Invoker("setPosition")
- 	public abstract void tudursvehiclemod$setPos(Vec3 pos);
+@@ -30,9 +30,27 @@
+ 	@org.spongepowered.asm.mixin.Shadow
+ 	private boolean detached;
  
 -	@Inject(method = "setup(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/Entity;ZZF)V", at = @At("TAIL"))
 -	private void tudursvehiclemod$applyVehicleRollAndPos(Level area, Entity focusedEntity, boolean thirdPerson,
@@ -30,7 +30,7 @@
  		if (!(focusedEntity instanceof Player player)) {
  			return;
  		}
-@@ -58,13 +76,7 @@
+@@ -61,13 +79,7 @@
  			if (missile instanceof com.example.tudursvehiclemod.entity.projectile.VehicleProjectileEntity) {
  				float missileYaw = missile.getViewYRot(tickProgress);
  				float missilePitch = missile.getViewXRot(tickProgress);
@@ -42,10 +42,10 @@
 -				}
 -				self.rotation().set(fresh);
 +				this.tudursvehiclemod$setAngles(missileYaw, missilePitch, 0f, inverseView);
- 				this.tudursvehiclemod$setPos(missile.getPosition(tickProgress));
- 				return;
- 			}
-@@ -108,7 +120,7 @@
+ 				// Where the missile is drawn - just after launch that's from the muzzle as this client shows the vehicle (client.render.ProjectileLaunchCompensation).
+ 				this.tudursvehiclemod$setPos(missile.getPosition(tickProgress).add(
+ 						com.example.tudursvehiclemod.client.render.ProjectileLaunchCompensation.offset((com.example.tudursvehiclemod.entity.projectile.VehicleProjectileEntity) missile, tickProgress)));
+@@ -113,7 +125,7 @@
  				// looking (same as it does outside free-look).
  				float rollDegrees = aircraft.getRoll(tickProgress);
  				if (rollDegrees != 0f) {
@@ -54,7 +54,7 @@
  				}
  				if (thirdPerson) {
  					this.tudursvehiclemod$setPos(tudursvehiclemod$pullBackAlongCurrentRotation(
-@@ -123,15 +135,8 @@
+@@ -128,15 +140,8 @@
  			float pitch = aircraft.getViewXRot(tickProgress);
  			float roll = aircraft.getRoll(tickProgress);
  
@@ -72,7 +72,7 @@
  
  			// Applied in BOTH first and third person for aircraft (unlike the other vehicles below, which only get it in first person).
  			if (thirdPerson) {
-@@ -151,7 +156,7 @@
+@@ -156,7 +161,7 @@
  
  		float rollDegrees = vehicle.getRoll(tickProgress);
  		if (rollDegrees != 0f) {
@@ -81,7 +81,22 @@
  		}
  
  		// Third person was left on vanilla's own
-@@ -201,8 +206,8 @@
+@@ -185,9 +190,12 @@
+ 	 * <li>force_camera: the view is always from the camera position itself - third person (F5) doesn't pull it back. A camera position more than a block from the seat's own eye (a view from outside, such as behind the vehicle) shows the player's own body, as third person would.</li>
+ 	 * </ul>
+ 	 * Nothing changes for a seat whose camera position has none of these, nor while a TV-guided missile is being steered. */
+-	@Inject(method = "setup(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/Entity;ZZF)V", at = @At("TAIL"))
+-	private void tudursvehiclemod$applyCameraPositionOptions(Level area, Entity focusedEntity, boolean thirdPerson,
++	@Inject(method = "setup(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/world/entity/Entity;ZZF)V", at = @At("TAIL"))
++	private void tudursvehiclemod$applyCameraPositionOptions(net.minecraft.world.level.BlockGetter blockGetter, Entity focusedEntity, boolean thirdPerson,
+ 			boolean inverseView, float tickProgress, CallbackInfo ci) {
++		if (!(blockGetter instanceof Level area)) {
++			return;
++		}
+ 		if (!(focusedEntity instanceof Player player)) {
+ 			return;
+ 		}
+@@ -271,8 +279,8 @@
  	/** Free-look's own third-person pull-back: since the rotation is left as whatever vanilla's own camera update already set it to.. */
  	private static Vec3 tudursvehiclemod$pullBackAlongCurrentRotation(Camera self, Level area, Player player,
  																   Vec3 eyePos) {

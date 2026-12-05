@@ -42,6 +42,66 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 	/** This backs casWaypointSpeedFraction (see that field's own doc), which used to be a plain (server-only) field - blade-spin rendering and engine sound are BOTH computed client-side, so a server-only value always reads as its own untouched default (0) on any observing client, including the piloting player's own, regardless of what the server-side value actually is. Same root cause and fix pattern as GEAR_DEPLOYED's and CARRIER_WEAPON_BAY_OVERRIDE_ACTIVE/_VALUE's own earlier fixes for this exact class of bug. */
 	private static final EntityDataAccessor<Float> CAS_WAYPOINT_SPEED_FRACTION =
 			SynchedEntityData.defineId(AircraftEntity.class, EntityDataSerializers.FLOAT);
+	/** Standby mode (tudursvehiclemod$toggleStandby()): synced, as the pilot's own client moves the aircraft too. */
+	private static final EntityDataAccessor<Boolean> STANDBY =
+			SynchedEntityData.defineId(AircraftEntity.class, EntityDataSerializers.BOOLEAN);
+	/** The crash this destroyed aircraft is in (tudursvehiclemod$beginCrash()): a CRASH_* pattern, plus CRASH_LEFT when it turns to the left; 0 for none. Synced, since the pilot's own client moves the aircraft (tudursvehiclemod$updateCrashMotion() runs on every side). */
+	private static final EntityDataAccessor<Integer> CRASH_STATE =
+			SynchedEntityData.defineId(AircraftEntity.class, EntityDataSerializers.INT);
+
+	/** The highest throttle in standby mode. */
+	public static final float STANDBY_MAX_THROTTLE = 0.3f;
+
+	/** Flying itself (a CAS strike, a carrier's aircraft, a drone or formation member), it keeps out of the other vehicles around it (CollisionAvoidance) - turned away just before it moves, whichever routine is flying it. */
+	@Override
+	public void move(net.minecraft.world.entity.MoverType type, Vec3 movement) {
+		if (type == net.minecraft.world.entity.MoverType.SELF && !this.level().isClientSide() && this.tudursvehiclemod$isAvoidingCollisions()) {
+			Vec3 steer = CollisionAvoidance.steer(this, movement, this::tudursvehiclemod$shouldAvoid);
+			if (steer.lengthSqr() > 0) {
+				movement = movement.add(steer);
+				this.setDeltaMovement(movement);
+			}
+		}
+		super.move(type, movement);
+	}
+
+	/** Whether this aircraft is flying itself, in the air - and so keeps out of other vehicles (CollisionAvoidance). Not while a player flies it. */
+	public boolean tudursvehiclemod$isAvoidingCollisions() {
+		if (!com.example.tudursvehiclemod.VehicleModServerConfig.get().autopilotCollisionAvoidance
+				|| this.getControllingPassenger() instanceof Player || this.tudursvehiclemod$isCarrierPlayerControlled() || this.onGround() || this.tudursvehiclemod$isDestroyed()) {
+			return false;
+		}
+		return this.tudursvehiclemod$isUsingRampedAutopilotThrottle() || this.tudursvehiclemod$isCasStrikeAircraft()
+				|| this.carrierMothershipUuid != null || this.carrierLaunchMothershipUuid != null;
+	}
+
+	/** Which vehicles this aircraft keeps out of: all of them, but not its own mothership while it is leaving it (the launch route) or coming back to land on it. */
+	public boolean tudursvehiclemod$shouldAvoid(AbstractVehicleEntity other) {
+		java.util.UUID id = other.getUUID();
+		boolean mothership = id.equals(this.carrierMothershipUuid) || id.equals(this.carrierLaunchMothershipUuid);
+		return !(mothership && (this.carrierReturning || this.tudursvehiclemod$isLaunchingFromCarrier()));
+	}
+
+	/** Whether this aircraft is in standby mode: held where it stands on the ground (or a deck, or the water for a seaplane), its throttle up to STANDBY_MAX_THROTTLE - an engine run-up, or waiting for the go ahead to take off. */
+	public boolean tudursvehiclemod$isStandby() {
+		return this.entityData.get(STANDBY);
+	}
+
+	/** Alt+G (by default): into standby mode, only while on the ground (or a deck, or the water for a seaplane) - throttle down to STANDBY_MAX_THROTTLE if above it - and out of it again. Leaves it by itself if it is no longer on the ground. Returns whether it is in standby mode now. */
+	public boolean tudursvehiclemod$toggleStandby() {
+		if (this.tudursvehiclemod$isStandby()) {
+			this.entityData.set(STANDBY, false);
+			return false;
+		}
+		if (!this.surfacedState || this.tudursvehiclemod$isDestroyed()) {
+			return false;
+		}
+		this.entityData.set(STANDBY, true);
+		if (this.getThrottle() > STANDBY_MAX_THROTTLE) {
+			this.setThrottleDirect(STANDBY_MAX_THROTTLE);
+		}
+		return true;
+	}
 
 	/** Recomputes cruiseSpeed from this entity's own actual velocity whenever CARRIER_PLAYER_CONTROLLED is seen as true - onTrackedDataSet() fires for the INITIAL sync of a tracked value too (not just later changes), so this covers both a normal switch AND switching into an aircraft the client had never tracked before (was out of render distance until the moment of mounting) in one path, correctly on whichever side is actually running this. */
 	@Override
@@ -101,12 +161,20 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 	/** See COORDINATED_TURN_MAX_BANK_DEGREES's own doc for the full reasoning. Computes ONE tick's worth of a proper banked/coordinated turn toward desiredYaw: banks (rolls) proportionally to the remaining yaw error (clamped to COORDINATED_TURN_MAX_BANK_DEGREES, ramped at ROLL_RATE_DEGREES_PER_TICK same as a player's own roll input rate), then derives this tick's own ACTUAL yaw rate by blending between yawRate (this aircraft's own flat, unbanked rate) and pitchRate (its own much faster pitch rate) according to how banked it currently is - fully banked achieves the full pitch-driven rate, level achieves only the plain yaw rate, matching the real mechanism (a banked pitch-up input IS the fast turn) rather than an artificial standalone multiplier. Returns {newYaw, newRoll} - callers apply everything else (speed, pitch-from-vertical-velocity, final orientation) exactly as before, just sourcing yaw/roll from here instead of a plain stepTowardAngle() call and a separately-computed, purely cosmetic roll. */
 	protected float[] tudursvehiclemod$computeCoordinatedTurn(float currentYaw, float currentRoll, float desiredYaw, float yawRate, float pitchRate) {
 		float yawError = Mth.wrapDegrees(desiredYaw - currentYaw);
-		float targetBank = Mth.clamp(yawError * COORDINATED_TURN_BANK_GAIN, -COORDINATED_TURN_MAX_BANK_DEGREES, COORDINATED_TURN_MAX_BANK_DEGREES);
-		float newRoll = currentRoll + Mth.clamp(targetBank - currentRoll, -ROLL_RATE_DEGREES_PER_TICK, ROLL_RATE_DEGREES_PER_TICK);
+		// The vehicle's own roll settings (asset.RollSettings): banking in at its roll_rate, no further than its max_roll - a lower bank turns more slowly (bankFraction below is still against the full 75).
+		float rollRate = this.tudursvehiclemod$getRollRate();
+		float maxBank = Math.min(COORDINATED_TURN_MAX_BANK_DEGREES, this.tudursvehiclemod$getMaxBank());
+		float targetBank = Mth.clamp(yawError * COORDINATED_TURN_BANK_GAIN, -maxBank, maxBank);
+		float newRoll = currentRoll + Mth.clamp(targetBank - currentRoll, -rollRate, rollRate);
 		float bankFraction = Math.abs(newRoll) / COORDINATED_TURN_MAX_BANK_DEGREES;
 		float effectiveYawRate = yawRate + (pitchRate - yawRate) * bankFraction;
 		float newYaw = stepTowardAngle(currentYaw, desiredYaw, effectiveYawRate);
 		return new float[]{newYaw, newRoll};
+	}
+
+	/** How fast the left/right keys roll it (degrees a tick): its "roll_rate" (asset.RollSettings), else ROLL_RATE_DEGREES_PER_TICK. Also the pace an autopilot's turn banks in at. */
+	protected float tudursvehiclemod$getRollRate() {
+		return this.tudursvehiclemod$getRollSettings().rateOr(ROLL_RATE_DEGREES_PER_TICK);
 	}
 
 	/** A standalone variant of tudursvehiclemod$computeCoordinatedTurn() for a caller that already computes its own roll independently (e.g. tudursvehiclemod$updateDroneWaypointAutopilot()'s own intentional, map-maker-configurable DroneWaypoint.rollAngle() feature) - takes whatever the current roll already IS (from wherever it actually came from) and returns only the resulting bank-boosted yaw rate, without computing or returning a roll value of its own at all. */
@@ -214,6 +282,8 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		builder.define(SYNCED_ROLL, 0.0f);
 		builder.define(CARRIER_PLAYER_CONTROLLED, false);
 		builder.define(CAS_WAYPOINT_SPEED_FRACTION, 0.0f);
+		builder.define(STANDBY, false);
+		builder.define(CRASH_STATE, 0);
 	}
 
 	/** Called once per tick by the stall check: true keeps the aircraft out of a stall this tick. None by default; VtolEntity keeps one for a short while after converting to aircraft mode (see its own override). */
@@ -380,15 +450,19 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		this.pendingPitchInput = 0f;
 
 		// Sign flipped per request.
-		float targetRollDelta = this.getSyncedSidewaysInput() * ROLL_RATE_DEGREES_PER_TICK * destroyedManeuverabilityMultiplier;
+		float targetRollDelta = this.getSyncedSidewaysInput() * this.tudursvehiclemod$getRollRate() * destroyedManeuverabilityMultiplier;
 
 		// Ease the ACTUALLY-APPLIED delta towards the target rate each tick, rather than jumping straight to it.
 		this.smoothedYawDelta += (targetYawDelta - this.smoothedYawDelta) * ROTATION_SMOOTHING;
 		this.smoothedPitchDelta += (targetPitchDelta - this.smoothedPitchDelta) * ROTATION_SMOOTHING;
-		this.smoothedRollDelta += (targetRollDelta - this.smoothedRollDelta) * ROTATION_SMOOTHING;
+		this.smoothedRollDelta += (targetRollDelta - this.smoothedRollDelta) * this.tudursvehiclemod$getRollSettings().responseOr(ROTATION_SMOOTHING);
 		float dYaw = this.smoothedYawDelta;
 		float dPitch = this.smoothedPitchDelta;
-		float dRoll = this.smoothedRollDelta;
+		float dRoll = tudursvehiclemod$limitBankStep(this.orientation, this.smoothedRollDelta, this.tudursvehiclemod$getMaxBank());
+		if (dRoll != this.smoothedRollDelta) {
+			// Held at the limit: nothing builds up to roll on past it once the key is let go.
+			this.smoothedRollDelta = dRoll;
+		}
 
 		// Apply the pilot's own input (if any) as a rotation in the aircraft's CURRENT local frame.
 		Quaternionf inputDelta = new Quaternionf()
@@ -409,7 +483,8 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 				float currentYaw = getYRot();
 				float currentRoll = getRoll();
 				if (!this.rollSnapTargetLocked) {
-					this.rollSnapTarget = Math.round(currentRoll / 90f) * 90f;
+					// The nearest 90, within its bank limit (max_roll).
+					this.rollSnapTarget = tudursvehiclemod$levelRollTarget(currentRoll, this.tudursvehiclemod$getMaxBank());
 					this.rollSnapTargetLocked = true;
 				}
 				Quaternionf levelTarget = new Quaternionf()
@@ -528,9 +603,16 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		}
 		this.prevPropellerRotation = this.propellerRotation;
 		this.prevOrientation.set(this.orientation);
+		// A crash (falling, or come down) takes the aircraft out of every bit of flight below: nobody controls it any more.
+		if (this.tudursvehiclemod$isCrashed()) {
+			this.tudursvehiclemod$updateCrashMotion();
+			return;
+		}
 
 		LivingEntity pilotEntity = getControllingPassenger();
 		Player player = pilotEntity instanceof Player p ? p : null;
+		// Belly-landed (StatusEffectType.BELLY_LANDING, synced): the pilot has no control at all - no throttle, no steering - until it is repaired.
+		boolean bellyLanded = this.tudursvehiclemod$isBellyLanded();
 
 		// See this method's own doc for why setGlowing() is safe/proven to use for this mod's own entities too. called unconditionally now (shooter nullable) rather than only while a player is actively controlling, so "no controlling player" is always treated the same as "lock mode inactive" and correctly clears any leftover highlight.
 		this.tudursvehiclemod$updateCarrierLockCandidatePreview(
@@ -572,7 +654,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			double actualSpeed = currentVelocity.x * forwardX + currentVelocity.z * forwardZ;
 			this.cruiseSpeed = (float) actualSpeed;
 			float impliedThrottle;
-			if (this.tudursvehiclemod$isOutOfFuel()) {
+			if (this.tudursvehiclemod$isEngineStopped()) {
 				// Out of fuel means no engine power at all, regardless of whatever speed this aircraft happens to be gliding/falling at right now - the speed itself is preserved above (cruiseSpeed) so it still decelerates naturally via gravity/drag, but treating that speed as genuine throttle-driven propulsion (the un-gated case below) would keep the engine "pushing" at that same speed while it slowly decays, instead of having no thrust at all from the moment fuel actually ran out.
 				impliedThrottle = 0f;
 			} else {
@@ -580,7 +662,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 						* Mth.lerp(this.getLandingGearProgress(), GEAR_DEPLOYED_MAX_SPEED_MULTIPLIER, 1f);
 				// Per the same direct report as actualSpeed's own doc above: the lower clamp bound here used to be a hardcoded 0f, silently discarding a genuinely negative (reversing) actualSpeed down to 0 even after the sign fix above - this aircraft's own normal piloted throttle range already allows down to def.reverseThrottle() (see updateThrottle()'s own call site further up this same method), so the implied throttle derived here does too, for the same continuity reason cruiseSpeed itself is preserved rather than zeroed.
 				impliedThrottle = effectiveMaxSpeedNow > 0f
-						? Mth.clamp((float) (actualSpeed / effectiveMaxSpeedNow), def.reverseThrottle(), 1f)
+						? Mth.clamp((float) (actualSpeed / effectiveMaxSpeedNow), def.reverseThrottle(), this.tudursvehiclemod$capForwardThrottle(1f))
 						: 0f;
 			}
 			setThrottleDirect(impliedThrottle);
@@ -591,8 +673,17 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		this.wasPiloted = player != null;
 
 		float throttle;
-		if (player != null) {
-			throttle = updateThrottle(player, 0.015f * def.throttleUpDown().orElse(1.0f), def.reverseThrottle(), 1.0f);
+		boolean standby = this.tudursvehiclemod$isStandby();
+		if (bellyLanded) {
+			throttle = 0f;
+			setThrottleDirect(0f);
+		} else if (player != null) {
+			// In standby mode, the throttle goes no higher than STANDBY_MAX_THROTTLE.
+			throttle = updateThrottle(player, 0.015f * def.throttleUpDown().orElse(1.0f), def.reverseThrottle(), standby ? STANDBY_MAX_THROTTLE : 1.0f);
+			if (standby && throttle > STANDBY_MAX_THROTTLE) {
+				throttle = STANDBY_MAX_THROTTLE;
+				setThrottleDirect(throttle);
+			}
 			// Applies specifically to this
 			// aircraft's own ground-taxi turning (see
 			// tudursvehiclemod$easeTowardsGroundAttitude()'s own doc,
@@ -716,12 +807,12 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			this.stallYawLocked = false;
 		} else if (surfaced) {
 			// Eases yaw-preserving pitch towards this vehicle's own configured "on ground" attitude (def.onGroundPitch().
-			if (this.cruiseSpeed <= def.maxSpeed() * GROUND_ATTITUDE_SPEED_FRACTION) {
-				tudursvehiclemod$easeTowardsGroundAttitude(def, player);
+			if (this.cruiseSpeed <= this.tudursvehiclemod$getScaledMaxSpeed() * GROUND_ATTITUDE_SPEED_FRACTION) {
+				tudursvehiclemod$easeTowardsGroundAttitude(def, bellyLanded ? null : player);
 				this.levelFlightYawLocked = false;
 				this.groundLevelYawLocked = false;
-			} else if (this.cruiseSpeed >= def.maxSpeed() * GROUND_LEVEL_SPEED_FRACTION) {
-				tudursvehiclemod$easeTowardsLevelOnGround(player);
+			} else if (this.cruiseSpeed >= this.tudursvehiclemod$getScaledMaxSpeed() * GROUND_LEVEL_SPEED_FRACTION) {
+				tudursvehiclemod$easeTowardsLevelOnGround(bellyLanded ? null : player);
 			} else {
 				this.levelFlightYawLocked = false;
 				this.groundLevelYawLocked = false;
@@ -745,7 +836,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			this.groundAttitudeYawLocked = false;
 			this.levelFlightYawLocked = false;
 			this.groundLevelYawLocked = false;
-		} else if (player != null) {
+		} else if (player != null && !bellyLanded) {
 			updateOrientation(player);
 			this.hasLifted = true;
 			// Not unpiloted-and-airborne right now, so the next time it becomes so (this player dismounts mid-air) it locks a fresh target yaw.
@@ -823,9 +914,9 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			this.orientation.normalize();
 			target = this.getDeltaMovement();
 		} else if (surfaced) {
-			// Grounded/floating: accelerates at the normal ground rate, but decelerates at its own, separately-tunable (and much gentler) rate.
+			// Grounded/floating: accelerates at the normal ground rate, but decelerates at its own, separately-tunable (and much gentler) rate. Sliding on its belly, it grinds to a halt far sooner (BELLY_SLIDE_DECEL_BLEND).
 			float targetSpeed = throttle * effectiveMaxSpeed;
-			float groundBlend = targetSpeed < this.cruiseSpeed ? GROUND_DECEL_BLEND : GROUND_SPEED_BLEND;
+			float groundBlend = bellyLanded ? BELLY_SLIDE_DECEL_BLEND : targetSpeed < this.cruiseSpeed ? GROUND_DECEL_BLEND : GROUND_SPEED_BLEND;
 			this.cruiseSpeed += (targetSpeed - this.cruiseSpeed) * groundBlend;
 			// The exponential decay above never mathematically reaches exactly 0, leaving a persistent, ever-shrinking-but-never-zero residual that a client/server split (cruiseSpeed is a plain, non-networked field computed independently on both) can very gradually diverge on over many ticks - snaps cleanly to the target once close enough, rather than approaching it asymptotically forever.
 			if (Math.abs(targetSpeed - this.cruiseSpeed) < 1.0e-4f) {
@@ -945,6 +1036,17 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			// Deliberately does NOT set hasLifted=true here.
 			this.tudursvehiclemod$resetSurfaceFloatLock();
 			target = new Vec3(target.x, LIFTOFF_VELOCITY, target.z);
+		}
+
+		if (standby) {
+			if (surfaced && !this.tudursvehiclemod$isDestroyed()) {
+				// Held where it stands, whatever the throttle; only settling onto the ground (or water) still moves it.
+				target = new Vec3(0, Math.min(0, target.y), 0);
+				this.cruiseSpeed = 0f;
+			} else if (!this.level().isClientSide()) {
+				// No longer on the ground (pushed off a deck, a catapult launch, destroyed): out of standby.
+				this.entityData.set(STANDBY, false);
+			}
 		}
 
 		double preMoveSpeed = target.length();
@@ -1157,7 +1259,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 				return;
 			}
 		}
-		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, this.tudursvehiclemod$getDroneSpeedFraction(), def.maxSpeed());
+		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, this.tudursvehiclemod$getDroneSpeedFraction(), this.tudursvehiclemod$getScaledMaxSpeed());
 		// Uses this vehicle's own ACTUAL yaw turn rate (getYawFollowRateDegrees() - what a manned pilot's own input is actually clamped to in updateOrientation(), equal to def.turnSpeed() * YAW_RATE_MULTIPLIER) rather than the raw, un-multiplied def.turnSpeed() - the drone was previously only using 1/3 of what a manned pilot could actually achieve with the same vehicle.
 		float effectiveTurnRate = this.getYawFollowRateDegrees();
 		// Natural circular-motion radius for this vehicle's own turn rate at this cruise speed, rather than an arbitrary uniform value - matches real circular motion (angularVelocity = speed / radius).
@@ -1177,8 +1279,8 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		Vec3 horizontalTarget = tangential.scale(cruiseSpeedTarget).add(radialCorrection);
 		// The radial correction term above (proportional to how far off the natural orbit radius the vehicle currently is - largest right after takeoff, starting near radius 0) was never capped once combined with the tangential component, and could push the resulting target magnitude far past the intended cruise speed - verified via simulation to reach over 150% of maxSpeed for a less-nimble (lower turnSpeed, so larger naturalRadius) vehicle. Hard-caps the combined vector to this vehicle's own real maxSpeed() - the autopilot should never demand more speed than the vehicle is actually capable of, no matter how large a transient correction need might be.
 		double horizontalTargetMagnitude = Math.sqrt(horizontalTarget.x * horizontalTarget.x + horizontalTarget.z * horizontalTarget.z);
-		if (horizontalTargetMagnitude > def.maxSpeed()) {
-			horizontalTarget = horizontalTarget.scale(def.maxSpeed() / horizontalTargetMagnitude);
+		if (horizontalTargetMagnitude > this.tudursvehiclemod$getScaledMaxSpeed()) {
+			horizontalTarget = horizontalTarget.scale(this.tudursvehiclemod$getScaledMaxSpeed() / horizontalTargetMagnitude);
 		}
 
 		double altitudeError = targetY - this.getY();
@@ -1198,7 +1300,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		double targetSpeedMagnitude = Math.sqrt(horizontalTarget.x * horizontalTarget.x + horizontalTarget.z * horizontalTarget.z);
 		Vec3 currentVelocity = this.getDeltaMovement();
 		double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, (float) targetSpeedMagnitude, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), def.maxSpeed());
+		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, (float) targetSpeedMagnitude, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), this.tudursvehiclemod$getScaledMaxSpeed());
 		float orbitSpeedResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 		double blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * orbitSpeedResponseBlend;
 
@@ -1290,7 +1392,8 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 
 	/** See carrierSpeedBoostFlags's own doc - the actual catapult-launch-speed mechanic. Instantly overwrites this aircraft's own velocity so its HORIZONTAL magnitude equals kmh (converted to blocks/tick), preserving both the current vertical (Y) velocity component and the current horizontal DIRECTION unchanged - only the horizontal speed jumps. fallbackDirX/fallbackDirZ (a normalized horizontal direction) is used instead whenever the current horizontal velocity is too close to zero to normalize on its own (the common case: waypoint 0's own boost, applied at spawn before this aircraft has ever moved at all - see tudursvehiclemod$setCarrierSpeedBoosts()'s own doc). Deliberately does nothing else: no cruiseSpeed/throttle bookkeeping beyond what this.setVelocity() itself implies, since tudursvehiclemod$updateDroneWaypointAutopilot()'s own per-tick blend-toward-target logic already reads this aircraft's own actual velocity fresh every tick (NOT a separately-tracked "boosted until when" state) - the very next autopilot tick picks up this elevated speed as its own new starting point and blends away from it exactly like it would from any other current speed, with no special "boost decay" of this method's own needed at all. Never called more than once per waypoint (by construction: only from the passedWaypoint transition itself, or from setCarrierSpeedBoosts()'s own one-time waypoint-0 spawn handling - never from anywhere that runs every tick), so it can never compound/double-apply the way naively re-snapping every tick while "still at" the boosted waypoint would. */
 	private void tudursvehiclemod$applyCarrierSpeedBoost(float kmh, double fallbackDirX, double fallbackDirZ) {
-		float boostBlocksPerTick = tudursvehiclemod$kmhToBlocksPerTick(kmh);
+		// A launch speed is an absolute speed, so it takes the server's speed multiplier too (VehicleSpeedScaling) - the takeoff speed it is there to reach scales with the top speed.
+		float boostBlocksPerTick = tudursvehiclemod$kmhToBlocksPerTick(VehicleSpeedScaling.scale(this, kmh));
 		Vec3 currentVelocity = this.getDeltaMovement();
 		double horizontalMag = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
 		double dirX;
@@ -1848,6 +1951,12 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 	public void readAdditionalSaveData(net.minecraft.nbt.CompoundTag tvmTag) {
 		com.example.tudursvehiclemod.compat.mc.world.level.storage.ValueInput view = com.example.tudursvehiclemod.compat.mc.world.level.storage.ValueInput.of(tvmTag);
 		super.readAdditionalSaveData(tvmTag);
+		this.entityData.set(CRASH_STATE, view.getIntOr("CrashState", 0));
+		this.wreckDamage = view.getFloatOr("WreckDamage", 0f);
+		this.crashSeeded = false;
+		// Restored before the position is reapplied after loading, so the box is built with it.
+		this.appliedBellyOffset = view.getDoubleOr("BellyOffset", 0.0);
+		this.bellyOffsetActive = view.getBooleanOr("BellyOffsetActive", false);
 		// See droneLandingCenter's own doc for why the landing state is persisted.
 		this.droneLandingCenter = null;
 		this.droneLandingHomePoint = null;
@@ -1945,6 +2054,16 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 	public void addAdditionalSaveData(net.minecraft.nbt.CompoundTag tvmTag) {
 		com.example.tudursvehiclemod.compat.mc.world.level.storage.ValueOutput view = com.example.tudursvehiclemod.compat.mc.world.level.storage.ValueOutput.of(tvmTag);
 		super.addAdditionalSaveData(tvmTag);
+		if (this.entityData.get(CRASH_STATE) != 0) {
+			view.putInt("CrashState", this.entityData.get(CRASH_STATE));
+		}
+		if (this.wreckDamage > 0f) {
+			view.putFloat("WreckDamage", this.wreckDamage);
+		}
+		if (this.appliedBellyOffset != 0.0 || this.bellyOffsetActive) {
+			view.putDouble("BellyOffset", this.appliedBellyOffset);
+			view.putBoolean("BellyOffsetActive", this.bellyOffsetActive);
+		}
 		if (this.droneLandingCenter != null) {
 			view.putString("DroneLandingCenter", this.droneLandingCenter.getX() + "," + this.droneLandingCenter.getY() + "," + this.droneLandingCenter.getZ());
 			if (this.droneLandingHomePoint != null) {
@@ -2124,8 +2243,26 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 	/** Whether droneTrackedYaw currently holds a real, previously-computed heading (see that field's own doc) - false right when a drone autopilot mode first engages (e.g. just activated, or just started landing), so that first tick seeds it from the vehicle's own actual current yaw instead of an uninitialized 0. */
 	private boolean droneTrackedYawInitialized;
 
-	/** Returns droneTrackedYaw if already initialized (see that field's own doc), otherwise seeds it from this vehicle's own actual current yaw first - called at the start of each drone autopilot mode that needs roll-independent yaw tracking. */
+	/** this.tickCount the autopilot last flew this aircraft on (tudursvehiclemod$seedDroneAttitudeIfResumed()); not saved - after a reload the autopilot starts fresh. */
+	private int droneAttitudeLastTick = Integer.MIN_VALUE;
+
+	/** Every autopilot mode steers from its own tracked attitude (droneTrackedYaw, droneTrackedRoll and its transition, droneOrbitTrackedRoll), never read back from the orientation. They used to be seeded only once and reset only when a drone landing finished - so an autopilot taking over after anything else had flown the aircraft (a player, an addon's ExternalMotionController, another routine) resumed from the attitude IT last left: the first tick snapped the heading and the bank back to it (an addon handing its own flight over to a drone combat lock measured 55.9 degrees of yaw in one tick, and a 60-degree bank dropping to 0). Called by each of them before reading those values: when the autopilot didn't fly the aircraft on the tick just before, all of them are taken from where the aircraft actually is now, so it carries on from there at its normal turn and roll rates. */
+	private void tudursvehiclemod$seedDroneAttitudeIfResumed() {
+		if (this.droneAttitudeLastTick != this.tickCount && this.droneAttitudeLastTick != this.tickCount - 1) {
+			float[] angles = extractYawPitchRoll(this.orientation);
+			this.droneTrackedYaw = angles[0];
+			this.droneTrackedYawInitialized = true;
+			this.droneTrackedRoll = angles[2];
+			this.droneTrackedRollInitialized = true;
+			this.droneOrbitTrackedRoll = angles[2];
+			this.droneRollTransitionTarget = Float.NaN;
+		}
+		this.droneAttitudeLastTick = this.tickCount;
+	}
+
+	/** Returns droneTrackedYaw if already initialized (see that field's own doc), otherwise seeds it from this vehicle's own actual current yaw first - called at the start of each drone autopilot mode that needs roll-independent yaw tracking. Re-seeded when the autopilot takes over again (tudursvehiclemod$seedDroneAttitudeIfResumed()). */
 	private float tudursvehiclemod$droneYawForNavigation() {
+		this.tudursvehiclemod$seedDroneAttitudeIfResumed();
 		if (!this.droneTrackedYawInitialized) {
 			this.droneTrackedYaw = this.getYRot();
 			this.droneTrackedYawInitialized = true;
@@ -2142,6 +2279,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 
 	/** Returns droneTrackedRoll if already initialized, otherwise seeds it from this vehicle's own actual current roll first - same pattern as tudursvehiclemod$droneYawForNavigation()'s own doc. */
 	private float tudursvehiclemod$droneRollForRendering() {
+		this.tudursvehiclemod$seedDroneAttitudeIfResumed();
 		if (!this.droneTrackedRollInitialized) {
 			this.droneTrackedRoll = this.getRoll();
 			this.droneTrackedRollInitialized = true;
@@ -2170,6 +2308,11 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		int transitionDurationTicks = Math.max(1, Math.round(DRONE_ROLL_TRANSITION_BASE_TICKS / Math.max(maneuverabilityMultiplier, 0.01f)));
 		float progress = Mth.clamp(this.droneRollTransitionTicks / (float) transitionDurationTicks, 0f, 1f);
 		float roll = Mth.lerp(progress, this.droneRollTransitionStart, targetRoll);
+		// Never more per tick than the transition's own pace (or ROLL_RATE_DEGREES_PER_TICK at this maneuverability, if faster) from the roll it had: the transition itself never needs more, so this only ever stops a jump - should the tracked roll and the transition's start ever disagree again.
+		float previous = this.tudursvehiclemod$droneRollForRendering();
+		float maxStep = Math.max(this.tudursvehiclemod$getRollRate() * Math.max(maneuverabilityMultiplier, 0.01f),
+				Math.abs(targetRoll - this.droneRollTransitionStart) / transitionDurationTicks);
+		roll = previous + Mth.clamp(roll - previous, -maxStep, maxStep);
 		this.droneTrackedRoll = roll;
 		return roll;
 	}
@@ -2218,7 +2361,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		double dy = targetY - this.getY();
 		double dz = targetZ - this.getZ();
 
-		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, waypoint.speedFraction(), def.maxSpeed());
+		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, waypoint.speedFraction(), this.tudursvehiclemod$getScaledMaxSpeed());
 		// This vehicle's own ACTUAL yaw turn rate, not the raw un-multiplied def.turnSpeed(). scaled specifically by this waypoint's own turnManeuverabilityMultiplier (see DroneWaypoint's own doc).
 		float effectiveTurnRate = this.getYawFollowRateDegrees() * waypoint.turnManeuverabilityMultiplier();
 
@@ -2241,7 +2384,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 
 		Vec3 currentVelocity = this.getDeltaMovement();
 		double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), def.maxSpeed());
+		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), this.tudursvehiclemod$getScaledMaxSpeed());
 		float speedResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 		double blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * speedResponseBlend;
 
@@ -2337,7 +2480,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		double centerZ = mothership.getZ();
 		double targetY = mothership.getY() + CARRIER_FORMATION_WAIT_ALTITUDE;
 
-		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, 0.6f, def.maxSpeed());
+		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, 0.6f, this.tudursvehiclemod$getScaledMaxSpeed());
 		float effectiveTurnRate = this.getYawFollowRateDegrees();
 		double turnRateRadPerTick = Math.toRadians(Math.max(effectiveTurnRate, 0.1f));
 		double naturalRadius = Math.min(cruiseSpeedTarget / turnRateRadPerTick, CARRIER_FORMATION_WAIT_MAX_RADIUS);
@@ -2353,8 +2496,8 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 				.scale(radiusError * DRONE_ORBIT_RADIAL_CORRECTION_GAIN);
 		Vec3 horizontalTarget = tangential.scale(cruiseSpeedTarget).add(radialCorrection);
 		double horizontalTargetMagnitude = Math.sqrt(horizontalTarget.x * horizontalTarget.x + horizontalTarget.z * horizontalTarget.z);
-		if (horizontalTargetMagnitude > def.maxSpeed()) {
-			horizontalTarget = horizontalTarget.scale(def.maxSpeed() / horizontalTargetMagnitude);
+		if (horizontalTargetMagnitude > this.tudursvehiclemod$getScaledMaxSpeed()) {
+			horizontalTarget = horizontalTarget.scale(this.tudursvehiclemod$getScaledMaxSpeed() / horizontalTargetMagnitude);
 		}
 
 		double altitudeError = targetY - this.getY();
@@ -2373,7 +2516,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		double targetSpeedMagnitude = Math.sqrt(horizontalTarget.x * horizontalTarget.x + horizontalTarget.z * horizontalTarget.z);
 		Vec3 currentVelocity = this.getDeltaMovement();
 		double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, (float) targetSpeedMagnitude, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), def.maxSpeed());
+		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, (float) targetSpeedMagnitude, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), this.tudursvehiclemod$getScaledMaxSpeed());
 		float orbitSpeedResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 		double blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * orbitSpeedResponseBlend;
 
@@ -2449,13 +2592,13 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 
 		Vec3 leaderVelocity = leader.getDeltaMovement();
 		double leaderHorizontalSpeed = Math.sqrt(leaderVelocity.x * leaderVelocity.x + leaderVelocity.z * leaderVelocity.z);
-		float baseTargetFraction = Mth.clamp((float) (leaderHorizontalSpeed / Math.max(1.0e-4f, def.maxSpeed())), 0.05f, 1.0f);
+		float baseTargetFraction = Mth.clamp((float) (leaderHorizontalSpeed / Math.max(1.0e-4f, this.tudursvehiclemod$getScaledMaxSpeed())), 0.05f, 1.0f);
 
 		// Per this whole method's own doc: signed, not the raw (always-positive) distance - a wingman ahead of where it should be needs to SLOW DOWN (negative adjustment), not speed up further just because it's still "far" from the target in absolute terms.
 		double alongTrackError = dx * leaderForwardX + dz * leaderForwardZ;
 		float speedAdjustment = Mth.clamp((float) (alongTrackError * DRONE_FORMATION_CATCH_UP_GAIN), -DRONE_FORMATION_MAX_SPEED_ADJUSTMENT, DRONE_FORMATION_MAX_SPEED_ADJUSTMENT);
 		float targetThrottleFraction = Mth.clamp(baseTargetFraction + speedAdjustment, 0.05f, 1.0f);
-		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, def.maxSpeed());
+		float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 
 		float currentTrackedYaw = this.tudursvehiclemod$droneYawForNavigation();
 		float bearingToTarget = horizontalDistance > 1.0e-4 ? (float) Math.toDegrees(Math.atan2(-dx, dz)) : currentTrackedYaw;
@@ -2475,7 +2618,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 
 		Vec3 currentVelocity = this.getDeltaMovement();
 		double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), def.maxSpeed());
+		double blendedSpeedMagnitude = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, this.entityData.get(CAS_WAYPOINT_SPEED_FRACTION), this.tudursvehiclemod$getScaledMaxSpeed());
 		float verticalResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 		double blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * verticalResponseBlend;
 
@@ -2883,7 +3026,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		if (torpedoRun) {
 			Vec3 velocityForTurn = this.getDeltaMovement();
 			double turnSpeed = Math.max(Math.sqrt(velocityForTurn.x * velocityForTurn.x + velocityForTurn.z * velocityForTurn.z),
-					def.maxSpeed() * CARRIER_LOCK_PURSUIT_THROTTLE_FRACTION);
+					this.tudursvehiclemod$getScaledMaxSpeed() * CARRIER_LOCK_PURSUIT_THROTTLE_FRACTION);
 			double turnRadius = turnSpeed / Math.toRadians(Math.max(0.1f, effectiveTurnRate));
 			torpedoCommand = this.torpedoRunPlanner.update(selfPos.x, selfPos.z, currentTrackedYaw, targetPos.x, targetPos.z, pointMode ? this.torpedoPointYaw : target.getYRot(),
 					attackStartAltitude, attackStopAltitude, turnRadius);
@@ -2925,20 +3068,20 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		if (holdHeadingAndClimb) {
 			// Yaw is held EXACTLY (no turn is intended here at all), and roll levels out at DOUBLE the normal coordinated-turn rate, so this wingman goes wings-level quickly and climbs cleanly, rather than gradually un-banking over many ticks while also trying to pitch up.
 			newYaw = currentTrackedYaw;
-			newRoll = this.droneOrbitTrackedRoll + Mth.clamp(0f - this.droneOrbitTrackedRoll, -ROLL_RATE_DEGREES_PER_TICK * 2f, ROLL_RATE_DEGREES_PER_TICK * 2f);
+			newRoll = this.droneOrbitTrackedRoll + Mth.clamp(0f - this.droneOrbitTrackedRoll, -this.tudursvehiclemod$getRollRate() * 2f, this.tudursvehiclemod$getRollRate() * 2f);
 			this.droneTrackedYaw = newYaw;
 			this.droneOrbitTrackedRoll = newRoll;
 
 			// A real aircraft simply flying straight at roughly CARRIER_LOCK_CLIMB_ANGLE_DEGREES (45) climb angle is entirely sufficient. Computes the target horizontal/vertical speed split DIRECTLY from that fixed angle - unambiguous - rather than a gain-based computation, blended smoothly toward (not snapped instantly) via the same blend mechanisms ordinary pursuit already uses.
 			targetThrottleFraction = CARRIER_LOCK_SUPPRESSED_THROTTLE_FRACTION;
-			float suppressedCruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, def.maxSpeed());
+			float suppressedCruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			double climbAngleRad = Math.toRadians(CARRIER_LOCK_CLIMB_ANGLE_DEGREES);
 			double targetHorizontalSpeed = suppressedCruiseSpeedTarget * Math.cos(climbAngleRad);
 			double targetClimbVerticalSpeed = suppressedCruiseSpeedTarget * Math.sin(climbAngleRad);
 
 			Vec3 currentVelocity = this.getDeltaMovement();
 			double currentHorizontalSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentHorizontalSpeedMagnitude, (float) targetHorizontalSpeed, targetThrottleFraction, def.maxSpeed());
+			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentHorizontalSpeedMagnitude, (float) targetHorizontalSpeed, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			float verticalResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 			blendedVerticalSpeed = currentVelocity.y + (targetClimbVerticalSpeed - currentVelocity.y) * verticalResponseBlend;
 		} else if (torpedoRun) {
@@ -2949,20 +3092,20 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 				newRoll = coordinatedTurn[1];
 			} else {
 				newYaw = currentTrackedYaw;
-				newRoll = this.droneOrbitTrackedRoll + Mth.clamp(0f - this.droneOrbitTrackedRoll, -ROLL_RATE_DEGREES_PER_TICK * 2f, ROLL_RATE_DEGREES_PER_TICK * 2f);
+				newRoll = this.droneOrbitTrackedRoll + Mth.clamp(0f - this.droneOrbitTrackedRoll, -this.tudursvehiclemod$getRollRate() * 2f, this.tudursvehiclemod$getRollRate() * 2f);
 			}
 			this.droneTrackedYaw = newYaw;
 			this.droneOrbitTrackedRoll = newRoll;
 
 			targetThrottleFraction = CARRIER_LOCK_PURSUIT_THROTTLE_FRACTION;
-			float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, def.maxSpeed());
+			float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			// Level at the run altitude above the target for the whole attack - never diving toward it.
 			double altitudeError = (targetPos.y + torpedoRunAltitude) - selfPos.y;
 			double targetVerticalSpeed = Mth.clamp(altitudeError * DRONE_ORBIT_ALTITUDE_CORRECTION_GAIN, -cruiseSpeedTarget * 0.5, cruiseSpeedTarget * 0.5);
 
 			Vec3 currentVelocity = this.getDeltaMovement();
 			double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, targetThrottleFraction, def.maxSpeed());
+			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			float verticalResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 			blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * verticalResponseBlend;
 		} else if (approachingWaypointNow) {
@@ -2978,13 +3121,13 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			this.droneOrbitTrackedRoll = newRoll;
 
 			targetThrottleFraction = CARRIER_LOCK_PURSUIT_THROTTLE_FRACTION;
-			float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, def.maxSpeed());
+			float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			double altitudeError = approachWaypointPos.y - selfPos.y;
 			double targetVerticalSpeed = Mth.clamp(altitudeError * DRONE_ORBIT_ALTITUDE_CORRECTION_GAIN, -cruiseSpeedTarget * 0.5, cruiseSpeedTarget * 0.5);
 
 			Vec3 currentVelocity = this.getDeltaMovement();
 			double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, targetThrottleFraction, def.maxSpeed());
+			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			float verticalResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 			blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * verticalResponseBlend;
 		} else {
@@ -2997,7 +3140,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 			this.droneOrbitTrackedRoll = newRoll;
 
 			targetThrottleFraction = CARRIER_LOCK_PURSUIT_THROTTLE_FRACTION;
-			float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, def.maxSpeed());
+			float cruiseSpeedTarget = this.tudursvehiclemod$rampAutopilotThrottle(def, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			// The dive-target Y itself is now targetPos.y PLUS a configurable offset (see CARRIER_LOCK_FALLING_WEAPON_DIVE_TARGET_Y_OFFSET's own doc for the default/override resolution) - a falling weapon (BOMB/DEPTH) attacking a ground/water target defaults to +20 (adjustable per Drone Center - carrierLockDiveTargetYOffsetOverride's own doc), every other case defaults to 0 (also adjustable, per the same direct request - "オフセット対象外の武器タイプの場合はデフォルト値を0としつつも調整可能"). The dive-toward-target STEERING itself (bearingToTarget just above) is otherwise completely unchanged from its own already-reverted behavior - this only shifts WHERE vertically the dive aims to end up.
 			boolean fallingWeaponForDiveOffset = groundOrWaterTarget
 					&& (attackWeapon.weaponType() == com.example.tudursvehiclemod.asset.WeaponType.BOMB
@@ -3014,7 +3157,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 
 			Vec3 currentVelocity = this.getDeltaMovement();
 			double currentSpeedMagnitude = Math.sqrt(currentVelocity.x * currentVelocity.x + currentVelocity.z * currentVelocity.z);
-			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, targetThrottleFraction, def.maxSpeed());
+			horizontalSpeed = this.tudursvehiclemod$blendCruiseSpeedToward(def, (float) currentSpeedMagnitude, cruiseSpeedTarget, targetThrottleFraction, this.tudursvehiclemod$getScaledMaxSpeed());
 			float verticalResponseBlend = Mth.clamp(def.acceleration(), 0.01f, 1.0f);
 			blendedVerticalSpeed = currentVelocity.y + (targetVerticalSpeed - currentVelocity.y) * verticalResponseBlend;
 		}
@@ -3181,6 +3324,335 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		this.tudursvehiclemod$setDroneLink(null);
 	}
 
+	// ------------------------------------------------------------------ crash (a destroyed aircraft wrecked further) and belly landing
+
+	/** CRASH_STATE patterns, chosen at random when the crash begins (tudursvehiclemod$beginCrash()): straight down with the nose at the ground; a spin, turning hard about the vertical with the nose well down; rolling over and over in a steep dive, keeping much of its speed; blown apart in mid-air (a big explosion), the wreck tumbling down. Then, once it has come down, CRASH_IMPACTED: it lies where it hit. */
+	public static final int CRASH_VERTICAL = 1;
+	public static final int CRASH_SPIN = 2;
+	public static final int CRASH_ROLL_DIVE = 3;
+	public static final int CRASH_EXPLODED = 4;
+	public static final int CRASH_IMPACTED = 5;
+	private static final int CRASH_PATTERN_MASK = 7;
+	/** Added to the pattern when the crash turns (spins, rolls, tumbles) to the left. */
+	public static final int CRASH_LEFT = 8;
+	/** The fastest (blocks a tick) a crashing aircraft falls - far beyond a stall's NEAR_STALL_MAX_FALL_SPEED. */
+	private static final double CRASH_MAX_FALL_SPEED = 3.0;
+	/** Sliding on its belly (StatusEffectType.BELLY_LANDING): how quickly its speed falls away each tick, against GROUND_DECEL_BLEND's gentle roll-out. */
+	protected static final float BELLY_SLIDE_DECEL_BLEND = 0.08f;
+	/** The landing gear counts as down at up to this much of its way up (getLandingGearProgress()): one still lowering, or not lowered at all, belly-lands. */
+	protected static final float GEAR_DOWN_TOLERANCE = 0.05f;
+
+	/** Damage a destroyed aircraft has taken since (tudursvehiclemod$hurtWreck()) - towards aircraftCrashDamageFraction of its max health, which crashes it. Server side, saved. */
+	private float wreckDamage;
+	/** The crash's own attitude, taken once from the aircraft's when it starts (each side its own) and turned from there every tick - kept in its own angles rather than read back out of the orientation, which can't hold a spin or a tumble without gimbal effects. */
+	private boolean crashSeeded;
+	private float crashYaw;
+	private float crashPitch;
+	private float crashRoll;
+
+	/** The crash pattern (CRASH_*), or 0 - none. Either side. */
+	public int tudursvehiclemod$getCrashPattern() {
+		return this.entityData.get(CRASH_STATE) & CRASH_PATTERN_MASK;
+	}
+
+	/** In a crash, falling or come down: out of control for good. Either side. */
+	public boolean tudursvehiclemod$isCrashed() {
+		return this.tudursvehiclemod$getCrashPattern() != 0;
+	}
+
+	/** Falling in a crash, not yet come down. Either side. */
+	public boolean tudursvehiclemod$isCrashFalling() {
+		int pattern = this.tudursvehiclemod$getCrashPattern();
+		return pattern >= CRASH_VERTICAL && pattern <= CRASH_EXPLODED;
+	}
+
+	/** 1 for a crash turning right, -1 left. */
+	private float tudursvehiclemod$crashDirection() {
+		return (this.entityData.get(CRASH_STATE) & CRASH_LEFT) != 0 ? -1f : 1f;
+	}
+
+	/** Belly-landed (StatusEffectType.BELLY_LANDING): no control until repaired. Either side (synced). */
+	public boolean tudursvehiclemod$isBellyLanded() {
+		return this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.BELLY_LANDING) > 0;
+	}
+
+	/** The nose-up attitude (on_ground_pitch) the aircraft rests at on the ground: none at all on its belly, and - for a model with a landing gear part - only as far as its gear is down (none with it up). */
+	public float tudursvehiclemod$groundPitch(VehicleDefinition def) {
+		if (this.tudursvehiclemod$isBellyLanded()) {
+			return 0f;
+		}
+		if (!this.tudursvehiclemod$hasLandingGearPart()) {
+			return def.onGroundPitch();
+		}
+		return def.onGroundPitch() * (1f - Mth.clamp(this.getLandingGearProgress(), 0f, 1f));
+	}
+
+	/** A destroyed aircraft still takes hits, towards a crash - until it is in one (VehicleModServerConfig.aircraftCrashEnabled). */
+	@Override
+	protected boolean tudursvehiclemod$takesWreckDamage() {
+		return !this.tudursvehiclemod$isCrashed() && com.example.tudursvehiclemod.VehicleModServerConfig.get().aircraftCrashEnabled;
+	}
+
+	/** A hit on the wreck while it is in the air: adds up, and crashes it at aircraftCrashDamageFraction of its max health. On the ground (or the water) a wreck takes no more, as before. */
+	@Override
+	protected boolean tudursvehiclemod$hurtWreck(ServerLevel world, net.minecraft.world.damagesource.DamageSource source, float damage) {
+		if (!this.tudursvehiclemod$isAirborneForCrash()) {
+			return false;
+		}
+		this.wreckDamage += damage;
+		if (this.wreckDamage >= this.getMaxHealth() * com.example.tudursvehiclemod.VehicleModServerConfig.get().aircraftCrashDamageFraction) {
+			this.tudursvehiclemod$beginCrash(world, 0);
+		}
+		return true;
+	}
+
+	/** Destroyed in the air: straight into a crash when the damage went more than aircraftCrashDamageFraction of max health beyond what it had left, or at aircraftDirectCrashChance anyway. */
+	@Override
+	protected void tudursvehiclemod$onDestroyedBy(ServerLevel world, float overkill) {
+		com.example.tudursvehiclemod.VehicleModServerConfig config = com.example.tudursvehiclemod.VehicleModServerConfig.get();
+		if (!config.aircraftCrashEnabled || this.tudursvehiclemod$isCrashed() || !this.tudursvehiclemod$isAirborneForCrash()) {
+			return;
+		}
+		if (overkill > this.getMaxHealth() * config.aircraftCrashDamageFraction || this.getRandom().nextDouble() < config.aircraftDirectCrashChance) {
+			this.tudursvehiclemod$beginCrash(world, 0);
+		}
+	}
+
+	/** In the air, as far as a crash goes: off the ground, out of the water, not resting on a runway deck, not sinking. Server side. */
+	private boolean tudursvehiclemod$isAirborneForCrash() {
+		return !this.onGround() && !this.isInWater() && !this.tudursvehiclemod$isSinking()
+				&& this.level().getGameTime() - this.lastCarriedByRunwayTick > 1
+				&& RunwayDeckCollision.deckUnder(this, RUNWAY_SKIM_HEIGHT) == null;
+	}
+
+	/** Into a crash, if not in one yet: pattern (CRASH_VERTICAL - CRASH_EXPLODED), or 0 for one at random; turning left or right at random. A mid-air explosion goes off at once, at twice the aircraft's own destruction explosion's power (up to 8). Server side. */
+	public void tudursvehiclemod$beginCrash(ServerLevel world, int pattern) {
+		if (this.tudursvehiclemod$isCrashed()) {
+			return;
+		}
+		int chosen = pattern >= CRASH_VERTICAL && pattern <= CRASH_EXPLODED ? pattern : CRASH_VERTICAL + this.getRandom().nextInt(CRASH_EXPLODED);
+		this.entityData.set(CRASH_STATE, chosen | (this.getRandom().nextBoolean() ? CRASH_LEFT : 0));
+		this.entityData.set(STANDBY, false);
+		this.wreckDamage = 0f;
+		this.crashSeeded = false;
+		if (chosen == CRASH_EXPLODED) {
+			this.tudursvehiclemod$queueExplosion(world, this.getX(), this.getY(), this.getZ(), Math.min(8f, this.tudursvehiclemod$destructionExplosionPower() * 2f));
+		}
+	}
+
+	/** A crash's motion, every tick, on every side (the pilot's own client moves the aircraft - CRASH_STATE is synced): no input counts. Falling, it turns by its pattern and drops ever faster (to CRASH_MAX_FALL_SPEED); on hitting the ground, a wall or the water it comes down (CRASH_IMPACTED, with an explosion of the aircraft's own destruction explosion's power unless in the water - which then sinks it as any wreck). Come down, it just lies there, sliding to a stop. */
+	private void tudursvehiclemod$updateCrashMotion() {
+		setThrottleDirect(0f);
+		Vec3 velocity = this.getDeltaMovement();
+		int pattern = this.tudursvehiclemod$getCrashPattern();
+		if (pattern == CRASH_IMPACTED) {
+			double vy = this.onGround() ? GROUNDED_STICK_VELOCITY : Math.max(-CRASH_MAX_FALL_SPEED, velocity.y - 0.08);
+			this.setDeltaMovement(velocity.x * 0.7, vy, velocity.z * 0.7);
+			this.cruiseSpeed = 0f;
+			this.move(MoverType.SELF, this.getDeltaMovement());
+			return;
+		}
+		if (!this.crashSeeded) {
+			float[] angles = extractYawPitchRoll(this.orientation);
+			this.crashYaw = angles[0];
+			this.crashPitch = angles[1];
+			this.crashRoll = angles[2];
+			this.crashSeeded = true;
+		}
+		float dir = this.tudursvehiclemod$crashDirection();
+		double hx = velocity.x;
+		double hz = velocity.z;
+		double vy = velocity.y;
+		switch (pattern) {
+			case CRASH_VERTICAL -> {
+				// Nose straight at the ground, losing the forward speed it had.
+				this.crashPitch += (-85f - this.crashPitch) * 0.08f;
+				this.crashRoll += (0f - this.crashRoll) * 0.05f;
+				hx *= 0.95;
+				hz *= 0.95;
+				vy = Math.max(-CRASH_MAX_FALL_SPEED, vy - 0.1);
+			}
+			case CRASH_SPIN -> {
+				// Turning hard about the vertical, nose well down, banked into the spin.
+				this.crashPitch += (-55f - this.crashPitch) * 0.1f;
+				this.crashYaw += dir * 14f;
+				this.crashRoll += (dir * 25f - this.crashRoll) * 0.1f;
+				hx *= 0.9;
+				hz *= 0.9;
+				vy = Math.max(-CRASH_MAX_FALL_SPEED * 0.7, vy - 0.08);
+			}
+			case CRASH_ROLL_DIVE -> {
+				// Rolling over and over in a steep dive, carrying much of its speed on.
+				this.crashPitch += (-40f - this.crashPitch) * 0.05f;
+				this.crashRoll += dir * 9f;
+				hx *= 0.99;
+				hz *= 0.99;
+				vy = Math.max(-CRASH_MAX_FALL_SPEED * 0.85, vy - 0.07);
+			}
+			default -> {
+				// Blown apart: the wreck tumbles end over end as it falls.
+				this.crashPitch += dir * 5f;
+				this.crashRoll += dir * 8f;
+				this.crashYaw += dir * 3f;
+				hx *= 0.97;
+				hz *= 0.97;
+				vy = Math.max(-CRASH_MAX_FALL_SPEED, vy - 0.09);
+			}
+		}
+		this.crashYaw = Mth.wrapDegrees(this.crashYaw);
+		this.crashPitch = Mth.wrapDegrees(this.crashPitch);
+		this.crashRoll = Mth.wrapDegrees(this.crashRoll);
+		this.setOrientationFromEuler(this.crashYaw, this.crashPitch, this.crashRoll);
+		this.orientation.normalize();
+		float[] angles = extractYawPitchRoll(this.orientation);
+		super.setYRot(angles[0]);
+		super.setXRot(angles[1]);
+		if (!this.level().isClientSide()) {
+			this.entityData.set(SYNCED_YAW, angles[0]);
+			this.entityData.set(SYNCED_PITCH, angles[1]);
+			this.entityData.set(SYNCED_ROLL, angles[2]);
+		}
+		this.cruiseSpeed = (float) Math.sqrt(hx * hx + hz * hz);
+		this.setDeltaMovement(hx, vy, hz);
+		this.move(MoverType.SELF, this.getDeltaMovement());
+		if (this.level() instanceof ServerLevel world && (this.onGround() || this.horizontalCollision || this.verticalCollision || this.isInWater())) {
+			if (!this.isInWater()) {
+				this.tudursvehiclemod$queueExplosion(world, this.getX(), this.getY(), this.getZ(), this.tudursvehiclemod$destructionExplosionPower());
+			}
+			this.entityData.set(CRASH_STATE, CRASH_IMPACTED | (this.entityData.get(CRASH_STATE) & CRASH_LEFT));
+		}
+	}
+
+	/** Touching down (tudursvehiclemod$checkLandingImpactDamage()) with the landing gear not fully down: a belly landing - bellyLandingDamageFraction of max health, plus bellyLandingSpeedDamage per block/tick of speed (as raw damage, past armor), and the belly landing status effect. Only for an aircraft a player flies, with a landing gear part, on solid ground (a runway deck too, not the water), and not with autoDeployLandingGear on. */
+	private void tudursvehiclemod$checkBellyLanding(ServerLevel world, double speed) {
+		// Not while the repaired gear is still coming down (bellyOffsetActive): rising off its belly, the aircraft can lose touch with the ground for a tick on the server, whose position follows the pilot's client - that is no landing.
+		if (this.tudursvehiclemod$isDestroyed() || this.tickCount < SPAWN_GRACE_TICKS || this.isInWater() || this.tudursvehiclemod$isBellyLanded()
+				|| this.bellyOffsetActive || !(this.getControllingPassenger() instanceof Player)) {
+			return;
+		}
+		com.example.tudursvehiclemod.VehicleModServerConfig config = com.example.tudursvehiclemod.VehicleModServerConfig.get();
+		if (config.autoDeployLandingGear || !this.tudursvehiclemod$hasLandingGearPart() || this.getLandingGearProgress() <= GEAR_DOWN_TOLERANCE) {
+			return;
+		}
+		// The faster of the speed it came in at and how far it really moved last tick (a piloted aircraft's own client moves it).
+		double touchdownSpeed = Math.max(speed, this.tudursvehiclemod$getStatusEffects().measuredHorizontalSpeed());
+		double fraction = Math.max(0.0, config.bellyLandingDamageFraction) + Math.max(0.0, config.bellyLandingSpeedDamage) * touchdownSpeed;
+		float damage = (float) (this.getMaxHealth() * fraction);
+		if (Float.isFinite(damage) && damage > 0f) {
+			this.tudursvehiclemod$applyRawDamage(world, damage);
+		}
+		if (!this.tudursvehiclemod$isDestroyed()) {
+			this.tudursvehiclemod$getStatusEffects().inflict(com.example.tudursvehiclemod.entity.status.StatusEffectType.BELLY_LANDING, com.example.tudursvehiclemod.entity.status.StatusEffectType.MAX_SEVERITY, true);
+		}
+	}
+
+	// ------------------------------------------------------------------ belly landing: sitting lower, on the fuselage
+
+	/** How far the aircraft sits lower than on its gear right now (blocks): its collision box starts this far above its position (makeBoundingBox()), so its model - drawn at its position - rests on its fuselage instead of its gear. Saved, since the saved position already has it in. */
+	private double appliedBellyOffset;
+	/** Set by a belly landing, cleared once the gear is fully down again after the repair: while set, the offset follows the gear (all of it with the gear up, none with it down - the aircraft rises as the repaired gear comes down). Saved. */
+	private boolean bellyOffsetActive;
+	/** Whether this side has updated the offset yet: the first time (an aircraft loaded, or arriving at a client) the position it came with already has the offset in, so it is adopted without moving. */
+	private boolean bellyOffsetSettled;
+
+	/** The belly landing offset this model asks for (BellyLandingOffsets, at the model's scale), 0 for none. */
+	public double tudursvehiclemod$getBellyLandingOffset() {
+		VehicleDefinition def = this.getDefinition();
+		return def == null ? 0.0 : com.example.tudursvehiclemod.asset.BellyLandingOffsets.of(this.getVehicleDefinitionId()) * def.scale();
+	}
+
+	/** The offset applied right now (0 - tudursvehiclemod$getBellyLandingOffset()). Either side. */
+	public double tudursvehiclemod$getAppliedBellyOffset() {
+		return this.appliedBellyOffset;
+	}
+
+	@Override
+	protected net.minecraft.world.phys.AABB makeBoundingBox() {
+		Vec3 position = this.position();
+		net.minecraft.world.phys.AABB box = super.makeBoundingBox();
+		return this.appliedBellyOffset != 0.0 ? box.move(0.0, this.appliedBellyOffset, 0.0) : box;
+	}
+
+	@Override
+	public void tick() {
+		super.tick();
+		this.tudursvehiclemod$updateBellyOffset();
+		if (this.level().isClientSide()) {
+			this.tudursvehiclemod$updateElevatorDeflection();
+		}
+	}
+
+	/** The smoothed pitch rate the elevators (asset.ElevatorParts) follow, degrees a tick, positive nose up: this tick's and the last. Client side only. */
+	private float elevatorPitchRate;
+	private float prevElevatorPitchRate;
+	/** The same for the rudders (asset.ElevatorParts.rudders()): the smoothed yaw rate, degrees a tick, positive nose right. */
+	private float rudderYawRate;
+	private float prevRudderYawRate;
+	/** The orientation at the last elevator/rudder update - the pitch and yaw rates are the turn since then about the aircraft's own lateral and vertical axes. */
+	private Quaternionf elevatorLastOrientation;
+
+	/** How quickly the elevators follow the pitching (fraction of the gap each tick) - quick, but smooth enough that a jittery pitch rate doesn't make them flutter. */
+	private static final float ELEVATOR_RESPONSE = 0.35f;
+
+	/** Client side, every tick, for an aircraft with elevators or rudders: the elevators follow its pitch rate about its own lateral axis (so a banked pull is still a pull), the rudders its yaw rate about its own vertical axis - each by its own full_rate (asset.ElevatorPart) - back to centre once it stops turning that way. Works for whoever flies it - the player, the autopilot, an addon - and on every client, from the orientation each one sees. */
+	private void tudursvehiclemod$updateElevatorDeflection() {
+		this.prevElevatorPitchRate = this.elevatorPitchRate;
+		this.prevRudderYawRate = this.rudderYawRate;
+		net.minecraft.resources.ResourceLocation id = this.getVehicleDefinitionId();
+		if ((com.example.tudursvehiclemod.asset.ElevatorParts.of(id).isEmpty() && com.example.tudursvehiclemod.asset.ElevatorParts.rudders(id).isEmpty())
+				|| this.orientation == null) {
+			return;
+		}
+		if (this.elevatorLastOrientation == null) {
+			this.elevatorLastOrientation = new Quaternionf(this.orientation);
+			return;
+		}
+		// The turn this tick in the aircraft's own frame. About +X a positive angle is nose down (the same sense as the pitch angle), so the nose-up rate is its negative.
+		Quaternionf turn = new Quaternionf(this.elevatorLastOrientation).conjugate().mul(this.orientation);
+		this.elevatorLastOrientation.set(this.orientation);
+		float sign = turn.w < 0f ? -1f : 1f;
+		float noseUpDegrees = (float) -Math.toDegrees(2.0 * Math.asin(Mth.clamp(turn.x * sign, -1f, 1f)));
+		// Bounded at the aircraft's own top pitch rate, so a jump in orientation (a teleport, a correction from the server) doesn't throw them to the stops.
+		float limit = Math.max(0.5f, this.getPitchFollowRateDegrees());
+		float target = this.tudursvehiclemod$isDestroyed() ? this.elevatorPitchRate : Mth.clamp(noseUpDegrees, -limit, limit);
+		this.elevatorPitchRate += (target - this.elevatorPitchRate) * ELEVATOR_RESPONSE;
+		// About +Y a positive angle swings the nose (+Z) towards +X - to the left of an aircraft facing +Z - so the nose-right rate is its negative.
+		float noseRightDegrees = (float) -Math.toDegrees(2.0 * Math.asin(Mth.clamp(turn.y * sign, -1f, 1f)));
+		float yawLimit = Math.max(0.5f, this.getYawFollowRateDegrees());
+		float yawTarget = this.tudursvehiclemod$isDestroyed() ? this.rudderYawRate : Mth.clamp(noseRightDegrees, -yawLimit, yawLimit);
+		this.rudderYawRate += (yawTarget - this.rudderYawRate) * ELEVATOR_RESPONSE;
+	}
+
+	@Override
+	public float tudursvehiclemod$getRudderYawRate(float tickDelta) {
+		return this.prevRudderYawRate + (this.rudderYawRate - this.prevRudderYawRate) * tickDelta;
+	}
+
+	@Override
+	public float tudursvehiclemod$getElevatorPitchRate(float tickDelta) {
+		return this.prevElevatorPitchRate + (this.elevatorPitchRate - this.prevElevatorPitchRate) * tickDelta;
+	}
+
+	/** Every tick, on every side: the offset (see appliedBellyOffset) moves with the gear while bellyOffsetActive. The collision box keeps where it is while the aircraft rests on something - so the aircraft itself drops by the gear's height as it lands on its belly, and rises again as the repaired gear comes down - moved only by the side that moves the aircraft (the server, or the client of the player flying it; the others get the position from it), the others just rebuilding the box. Destroyed, the gear stays as it was, and so does the offset. */
+	private void tudursvehiclemod$updateBellyOffset() {
+		double full = this.tudursvehiclemod$getBellyLandingOffset();
+		if (this.tudursvehiclemod$isBellyLanded()) {
+			this.bellyOffsetActive = true;
+		} else if (this.getLandingGearProgress() <= 0f) {
+			this.bellyOffsetActive = false;
+		}
+		double wanted = this.bellyOffsetActive && full > 0.0 ? full * Mth.clamp(this.getLandingGearProgress(), 0f, 1f) : 0.0;
+		boolean settled = this.bellyOffsetSettled;
+		this.bellyOffsetSettled = true;
+		if (Math.abs(wanted - this.appliedBellyOffset) < 1.0e-4) {
+			return;
+		}
+		double change = wanted - this.appliedBellyOffset;
+		this.appliedBellyOffset = wanted;
+		boolean moves = settled && this.isControlledByLocalInstance() && (this.onGround() || this.tudursvehiclemod$isBellyLanded());
+		this.setPos(this.getX(), this.getY() - (moves ? change : 0.0), this.getZ());
+	}
+
 	/** Roll (bank angle) magnitude at touchdown within this range counts as a safe landing attitude - no attitude-specific damage at all (speed-based crash damage from checkBlockCrashDamage()/checkEntityCrashDamage() still applies independently, regardless of roll). */
 	private static final float LANDING_ATTITUDE_SAFE_DEGREES = 20f;
 	/** Roll magnitude at touchdown up to this many degrees: damaged, but survives and levels back out. Beyond this: destroyed outright, keeping whatever roll it had at touchdown. */
@@ -3316,6 +3788,8 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 	protected static final float WATER_DITCHING_DAMAGE_PER_SPEED = LANDING_IMPACT_DAMAGE_PER_SPEED * 8.0f;
 	/** Minimum damage fraction a water ditching always costs, regardless of the speed-based formula above. */
 	protected static final float WATER_DITCHING_MIN_DAMAGE_FRACTION = 0.1f;
+	/** How far above a runway's deck (blocks) an aircraft still counts as on it, for landing damage (tudursvehiclemod$checkLandingImpactDamage()). */
+	protected static final double RUNWAY_SKIM_HEIGHT = 0.3;
 	/** So tudursvehiclemod$checkLandingImpactDamage() only fires once, on the actual transition from airborne to grounded/surfaced, rather than re-triggering every tick this aircraft remains on the ground/water. */
 	protected boolean wasGroundedForImpact;
 
@@ -3323,13 +3797,24 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		if (!(this.level() instanceof ServerLevel serverWorld)) {
 			return;
 		}
-		boolean groundedNow = this.onGround() || this.isInWater();
+		// On a runway, "grounded" takes in skimming the deck by a little (RUNWAY_SKIM_HEIGHT): an aircraft rolling fast along a deck leaves it by a hair from one tick to the next - the deck heaving under it, the wings carrying nearly all its weight - and each return used to count as a fresh landing, hitting it with landing damage the moment its speed passed LANDING_IMPACT_SPEED_FRACTION of its top speed. Only a real touchdown, from higher up, counts now.
+		AbstractVehicleEntity deck = this.onGround() || this.isInWater() ? null : RunwayDeckCollision.deckUnder(this, RUNWAY_SKIM_HEIGHT);
+		boolean groundedNow = this.onGround() || this.isInWater() || deck != null;
 		boolean justLanded = groundedNow && !this.wasGroundedForImpact;
 		this.wasGroundedForImpact = groundedNow;
 		if (!justLanded) {
 			return;
 		}
-		double threshold = def.maxSpeed() * LANDING_IMPACT_SPEED_FRACTION;
+		// Landing on a deck: what counts is the speed relative to the deck, not to the world - a carrier steaming into the wind takes that much off the landing.
+		if (deck == null && this.onGround()) {
+			deck = RunwayDeckCollision.deckUnder(this, RUNWAY_SKIM_HEIGHT);
+		}
+		if (deck != null) {
+			Vec3 own = this.getDeltaMovement();
+			preMoveSpeed = Math.min(preMoveSpeed, own.subtract(deck.getX() - deck.xo, deck.getY() - deck.yo, deck.getZ() - deck.zo).length());
+		}
+		this.tudursvehiclemod$checkBellyLanding(serverWorld, preMoveSpeed);
+		double threshold = this.tudursvehiclemod$getScaledMaxSpeed() * LANDING_IMPACT_SPEED_FRACTION;
 		if (preMoveSpeed < threshold) {
 			return;
 		}
@@ -3470,7 +3955,7 @@ public class AircraftEntity extends AbstractVehicleEntity implements FreeCameraV
 		float[] current = extractYawPitchRoll(this.orientation);
 		float baseSmoothing = 0.3f;
 		float newYaw = current[0] + Mth.wrapDegrees(this.groundAttitudeTargetYaw - current[0]) * baseSmoothing;
-		float newPitch = current[1] + (-def.onGroundPitch() - current[1]) * baseSmoothing;
+		float newPitch = current[1] + (-this.tudursvehiclemod$groundPitch(def) - current[1]) * baseSmoothing;
 		float rollSmoothing = Math.min(1f, baseSmoothing * GROUND_ROLL_SMOOTHING_MULTIPLIER);
 		float newRoll = current[2] + (0f - current[2]) * rollSmoothing;
 		this.setOrientationFromEuler(newYaw, newPitch, newRoll);

@@ -1,0 +1,35 @@
+--- a/com/example/tudursvehiclemod/entity/DamageScaling.java
++++ b/com/example/tudursvehiclemod/entity/DamageScaling.java
+@@ -59,7 +59,7 @@
+ 			// A weapon that does no damage of its own is left exactly as before.
+ 			return target.hurt(source, damage);
+ 		}
+-		if (target instanceof LivingEntity living && projectile != null && !source.is(net.minecraft.tags.DamageTypeTags.NO_KNOCKBACK)) {
++		if (target instanceof LivingEntity living && projectile != null && true) {
+ 			knockBackOnly(living, projectile);
+ 		}
+ 		return false;
+@@ -120,20 +120,9 @@
+ 			return this.base.shouldBlockExplode(explosion, level, pos, state, power);
+ 		}
+ 
+-		/** At 0 no damage: vanilla still pushes an entity it doesn't damage (ServerExplosion.hurtEntities()). */
+-		@Override
+-		public boolean shouldDamageEntity(Explosion explosion, Entity entity) {
+-			return this.blastScale > 0f && this.base.shouldDamageEntity(explosion, entity);
+-		}
+-
+-		@Override
+-		public float getEntityDamageAmount(Explosion explosion, Entity entity, float exposure) {
+-			return this.base.getEntityDamageAmount(explosion, entity, exposure) * this.blastScale;
+-		}
+-
+-		@Override
+-		public float getKnockbackMultiplier(Entity entity) {
+-			return this.base.getKnockbackMultiplier(entity);
++		/** 1.20.1: entity damage from the explosion is scaled in forge.mixin.ScaledExplosionForgeMixin. */
++		public float tudursvehiclemod$blastScale() {
++			return this.blastScale;
+ 		}
+ 	}
+ }

@@ -61,6 +61,7 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 
 		VehicleDefinition def = entity.getDefinition();
 		state.model = def.model();
+		state.definitionId = entity.getVehicleDefinitionId();
 		state.texture = def.texture();
 		state.scale = def.scale();
 		state.yaw = entity.getViewYRot(tickProgress);
@@ -176,6 +177,41 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 			state.trackRollerPartRotation = java.util.Map.of();
 		}
 
+		// Elevators and rudders (asset.ElevatorParts - kept beside the definition rather than in it), each tilted by the pitching or yawing.
+		var elevators = com.example.tudursvehiclemod.asset.ElevatorParts.of(entity.getVehicleDefinitionId());
+		var rudders = com.example.tudursvehiclemod.asset.ElevatorParts.rudders(entity.getVehicleDefinitionId());
+		if (elevators.isEmpty() && rudders.isEmpty()) {
+			state.controlSurfaces = java.util.List.of();
+			state.controlSurfaceRotations = java.util.List.of();
+		} else {
+			java.util.List<com.example.tudursvehiclemod.asset.ElevatorPart> surfaces = new java.util.ArrayList<>(elevators.size() + rudders.size());
+			java.util.List<org.joml.Quaternionf> rotations = new java.util.ArrayList<>(elevators.size() + rudders.size());
+			for (var elevator : elevators) {
+				surfaces.add(elevator);
+				rotations.add(entity.tudursvehiclemod$getElevatorRotation(elevator, tickProgress));
+			}
+			for (var rudder : rudders) {
+				surfaces.add(rudder);
+				rotations.add(entity.tudursvehiclemod$getRudderRotation(rudder, tickProgress));
+			}
+			state.controlSurfaces = surfaces;
+			state.controlSurfaceRotations = rotations;
+		}
+		// Groups moving with a toggle part (asset.PartLinks "child_parts" - a folding/swing wing's ailerons, pylons, ordnance...): each one's toggle-part movement this frame, and those that are plain body geometry (drawn on their own below).
+		var links = com.example.tudursvehiclemod.asset.PartLinks.of(entity.getVehicleDefinitionId());
+		if (!links.parentOfPart().isEmpty()) {
+			java.util.Map<String, org.joml.Matrix4f> linked = new java.util.HashMap<>();
+			for (String child : links.parentOfPart().keySet()) {
+				org.joml.Matrix4f matrix = entity.tudursvehiclemod$getLinkedParentMatrix(child, null, tickProgress);
+				if (matrix != null) {
+					linked.put(child, matrix);
+				}
+			}
+			state.linkedPartMatrices = linked;
+		} else {
+			state.linkedPartMatrices = java.util.Map.of();
+		}
+
 		state.steeringWheelParts = def.steeringWheelParts();
 		if (!def.steeringWheelParts().isEmpty()) {
 			java.util.Map<String, org.joml.Quaternionf> steeringWheelRotation = new java.util.HashMap<>();
@@ -235,15 +271,34 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 			java.util.List<VehicleRenderState.LightBeam> beams = new java.util.ArrayList<>(def.searchLightParts().size());
 			for (var light : def.searchLightParts()) {
 				float[] worldAim = entity.tudursvehiclemod$getSearchLightWorldAim(light, tickProgress);
+				// The cone is drawn before the body's rotation (it's aimed in world axes), so its apex is the pivot turned, tilted and scaled with the vehicle - from the render origin, which already has the body frame offset.
+				net.minecraft.world.phys.Vec3 apex = entity.tudursvehiclemod$getModelPointOffset(light.part(), light.pivotX(), light.pivotY(), light.pivotZ(), tickProgress)
+						.subtract(state.bodyFrameOffset);
 				beams.add(new VehicleRenderState.LightBeam(
-						light.pivotX(), light.pivotY(), light.pivotZ(),
+						apex.x, apex.y, apex.z,
 						worldAim[0], worldAim[1],
 						light.startColorArgb(), light.endColorArgb(),
 						light.length(), light.endRadius()));
 			}
 			state.activeSearchLightBeams = beams;
-			// Now fully superseded by block overlays (confirmed unrelated to the still-needed beam cone guide).
-			state.activeBlockOverlays = com.example.tudursvehiclemod.client.render.SearchLightIllumination.getBlockOverlays(entity);
+		}
+		// Now fully superseded by block overlays (confirmed unrelated to the still-needed beam cone guide). The nav lights' coloured overlays too (SearchLightIllumination), whether or not the search light is on.
+		state.activeBlockOverlays = com.example.tudursvehiclemod.client.render.SearchLightIllumination.getBlockOverlays(entity);
+		// nav_light_parts: lamps full bright and a glow in their colour while they're on.
+		state.navLightGroups = def.navLightParts().isEmpty() ? java.util.List.of() : def.navLightParts().stream().map(com.example.tudursvehiclemod.asset.NavLightPart::part).toList();
+		state.navLightsLit = !def.navLightParts().isEmpty() && !entity.tudursvehiclemod$isDestroyed() && entity.tudursvehiclemod$areNavLightsOn();
+		if (state.navLightsLit) {
+			java.util.List<VehicleRenderState.NavLightGlow> glows = new java.util.ArrayList<>(def.navLightParts().size());
+			for (var navLight : def.navLightParts()) {
+				if (((navLight.colorArgb() >>> 24) & 0xFF) == 0) {
+					continue;
+				}
+				net.minecraft.world.phys.Vec3 offset = entity.tudursvehiclemod$getModelPointOffset(navLight.part(), navLight.pivotX(), navLight.pivotY(), navLight.pivotZ(), tickProgress);
+				glows.add(new VehicleRenderState.NavLightGlow(offset.x, offset.y, offset.z, navLight.colorArgb()));
+			}
+			state.navLightGlows = glows;
+		} else {
+			state.navLightGlows = java.util.List.of();
 		}
 	}
 
@@ -264,6 +319,12 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 		}
 		if (!state.activeBlockOverlays.isEmpty()) {
 			tudursvehiclemod$renderBlockOverlays(state, matrices, queue);
+		}
+		// Lit nav lights' glows, facing the camera (in world axes, so before the body's rotation).
+		for (var glow : state.navLightGlows) {
+			ProjectileGlowRenderer.submitPointGlow(matrices, queue, cameraState,
+					glow.offsetX() - state.bodyFrameOffset.x, glow.offsetY() - state.bodyFrameOffset.y, glow.offsetZ() - state.bodyFrameOffset.z,
+					state.x + glow.offsetX(), state.y + glow.offsetY(), state.z + glow.offsetZ(), glow.colorArgb());
 		}
 		// CarEntity's own visual judder - see
 		// AbstractVehicleEntity's own getRenderYOffset() doc. Applied in
@@ -309,12 +370,51 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 
 			renderTriangles(queue, matrices, layer, model.getTrianglesExcluding(animatedGroups), light, tintColor);
 
+			// Plain body groups moving with a toggle part (asset.PartLinks).
+			if (!state.linkedPartMatrices.isEmpty()) {
+				java.util.Set<String> ownParts = tudursvehiclemod$getOwnPartNames(state);
+				for (var entry : state.linkedPartMatrices.entrySet()) {
+					if (ownParts.contains(entry.getKey()) || state.customPartTransforms.containsKey(entry.getKey()) || state.navLightGroups.contains(entry.getKey())) {
+						continue;
+					}
+					ObjModel.Triangles partTriangles = model.getGroup(entry.getKey());
+					if (partTriangles.isEmpty()) {
+						continue;
+					}
+					matrices.pushPose();
+					tudursvehiclemod$applyLinkedParent(state, entry.getKey(), matrices);
+					renderTriangles(queue, matrices, layer, partTriangles, light, tintColor);
+					matrices.popPose();
+				}
+			}
+
+			// nav_light_parts' lamps: full bright while lit (a lamp gives light rather than taking it), the vehicle's own light otherwise. A lamp that's also another part (a toggle part, a weapon part...) is drawn by that part's loop instead, as the part.
+			if (!state.navLightGroups.isEmpty()) {
+				java.util.Set<String> ownParts = tudursvehiclemod$getOwnPartNames(state);
+				int lampLight = state.navLightsLit ? net.minecraft.client.renderer.LightTexture.FULL_BRIGHT : light;
+				java.util.Set<String> drawn = new java.util.HashSet<>();
+				for (String group : state.navLightGroups) {
+					if (!drawn.add(group) || ownParts.contains(group) || state.customPartTransforms.containsKey(group)) {
+						continue;
+					}
+					ObjModel.Triangles partTriangles = model.getGroup(group);
+					if (partTriangles.isEmpty()) {
+						continue;
+					}
+					matrices.pushPose();
+					tudursvehiclemod$applyLinkedParent(state, group, matrices);
+					renderTriangles(queue, matrices, layer, partTriangles, lampLight, tintColor);
+					matrices.popPose();
+				}
+			}
+
 			for (var part : state.spinningParts) {
 				ObjModel.Triangles partTriangles = model.getGroup(part.part());
 				if (partTriangles.isEmpty()) {
 					continue;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, part.part(), matrices);
 				// A blade that's a child of a
 				// VtolRotorPart (see PartAnimation's own vtolRotorParent
 				// doc) ADDITIONALLY inherits that parent nacelle's own
@@ -353,6 +453,7 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 					progress = 1f - progress;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, part.part(), matrices);
 				if ("slide".equals(part.mode())) {
 					matrices.translate(part.offsetX() * progress, part.offsetY() * progress, part.offsetZ() * progress);
 				} else if ("slide_rotate".equals(part.mode())) {
@@ -389,6 +490,7 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 					continue;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, part.part(), matrices);
 				if (part.childInfo().isPresent()) {
 					com.example.tudursvehiclemod.asset.WeaponPart.ChildInfo childInfo = part.childInfo().get();
 					org.joml.Quaternionf parentRotation = state.weaponPartParentRotation.getOrDefault(part.part(), new org.joml.Quaternionf());
@@ -440,6 +542,7 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 					continue;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, wheelPart.part(), matrices);
 				org.joml.Quaternionf rotation = state.wheelPartRotation.getOrDefault(wheelPart.part(), new org.joml.Quaternionf());
 				matrices.translate(wheelPart.pivotX(), wheelPart.pivotY(), wheelPart.pivotZ());
 				matrices.mulPose(rotation);
@@ -455,6 +558,7 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 					continue;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, rollerPart.part(), matrices);
 				org.joml.Quaternionf rotation = state.trackRollerPartRotation.getOrDefault(rollerPart.part(), new org.joml.Quaternionf());
 				matrices.translate(rollerPart.pivotX(), rollerPart.pivotY(), rollerPart.pivotZ());
 				matrices.mulPose(rotation);
@@ -470,10 +574,27 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 					continue;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, steeringWheelPart.part(), matrices);
 				org.joml.Quaternionf rotation = state.steeringWheelPartRotation.getOrDefault(steeringWheelPart.part(), new org.joml.Quaternionf());
 				matrices.translate(steeringWheelPart.pivotX(), steeringWheelPart.pivotY(), steeringWheelPart.pivotZ());
 				matrices.mulPose(rotation);
 				matrices.translate(-steeringWheelPart.pivotX(), -steeringWheelPart.pivotY(), -steeringWheelPart.pivotZ());
+				renderTriangles(queue, matrices, layer, partTriangles, light, tintColor);
+				matrices.popPose();
+			}
+
+			// Elevators and rudders (asset.ElevatorPart) - tilted about their own pivot with the pitching / yawing.
+			for (int i = 0; i < state.controlSurfaces.size(); i++) {
+				var surface = state.controlSurfaces.get(i);
+				ObjModel.Triangles partTriangles = model.getGroup(surface.part());
+				if (partTriangles.isEmpty()) {
+					continue;
+				}
+				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, surface.part(), matrices);
+				matrices.translate(surface.pivotX(), surface.pivotY(), surface.pivotZ());
+				matrices.mulPose(state.controlSurfaceRotations.get(i));
+				matrices.translate(-surface.pivotX(), -surface.pivotY(), -surface.pivotZ());
 				renderTriangles(queue, matrices, layer, partTriangles, light, tintColor);
 				matrices.popPose();
 			}
@@ -534,6 +655,7 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 					continue;
 				}
 				matrices.pushPose();
+				tudursvehiclemod$applyLinkedParent(state, rotor.part(), matrices);
 				matrices.translate(rotor.pivotX(), rotor.pivotY(), rotor.pivotZ());
 				matrices.mulPose(tudursvehiclemod$safeAxisAngleDeg(
 						rotor.axisX(), rotor.axisY(), rotor.axisZ(),
@@ -552,6 +674,14 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 				}
 				ObjModel.Triangles partTriangles = model.getGroup(part.part());
 				if (partTriangles.isEmpty()) {
+					continue;
+				}
+				// One moving with a toggle part (asset.PartLinks - ordnance on a swing wing's pylon) needs its own matrix, so it's drawn on its own.
+				if (state.linkedPartMatrices.containsKey(part.part())) {
+					matrices.pushPose();
+					tudursvehiclemod$applyLinkedParent(state, part.part(), matrices);
+					renderTriangles(queue, matrices, layer, partTriangles, light, tintColor);
+					matrices.popPose();
 					continue;
 				}
 				ammoBatch.add(partTriangles);
@@ -573,11 +703,29 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 		return new org.joml.Quaternionf().fromAxisAngleDeg(x, y, z, angleDeg);
 	}
 
-	/** See the call site's own comment - built once per model, reused every frame afterwards. Keyed by model Identifier, since every vehicle sharing a model necessarily shares the same part lists too. Plain HashMap is safe: only ever touched from the render thread. */
+	/** See the call site's own comment - built once per vehicle definition, reused every frame afterwards. Keyed by the definition (vehicles sharing a model can still have different parts), and started again whenever the definitions are reloaded (tudursvehiclemod$partCaches()). Plain HashMap is safe: only ever touched from the render thread. */
 	private static final java.util.Map<net.minecraft.resources.ResourceLocation, java.util.Set<String>> ANIMATED_GROUPS_CACHE = new java.util.HashMap<>();
+	/** The definitions' generation (VehicleRegistry.generation()) the part caches were built for. */
+	private static int partCachesGeneration = -1;
+
+	/** cache, emptied first (both part caches) if the definitions have been reloaded since it was last used. */
+	private static java.util.Map<net.minecraft.resources.ResourceLocation, java.util.Set<String>> tudursvehiclemod$partCaches(java.util.Map<net.minecraft.resources.ResourceLocation, java.util.Set<String>> cache) {
+		int generation = com.example.tudursvehiclemod.asset.VehicleRegistry.generation();
+		if (generation != partCachesGeneration) {
+			ANIMATED_GROUPS_CACHE.clear();
+			OWN_PART_NAMES_CACHE.clear();
+			partCachesGeneration = generation;
+		}
+		return cache;
+	}
+
+	/** What the part caches are kept by: the definition, or its model if the state has none. */
+	private static net.minecraft.resources.ResourceLocation tudursvehiclemod$partCacheKey(VehicleRenderState state) {
+		return state.definitionId != null ? state.definitionId : state.model;
+	}
 
 	private static java.util.Set<String> tudursvehiclemod$getAnimatedGroupNames(VehicleRenderState state) {
-		return ANIMATED_GROUPS_CACHE.computeIfAbsent(state.model, unused -> {
+		return tudursvehiclemod$partCaches(ANIMATED_GROUPS_CACHE).computeIfAbsent(tudursvehiclemod$partCacheKey(state), unused -> {
 			java.util.Set<String> names = new java.util.HashSet<>();
 			for (var part : state.spinningParts) {
 				names.add(part.part());
@@ -606,8 +754,44 @@ public class VehicleEntityRenderer extends EntityRenderer<AbstractVehicleEntity,
 			for (var part : state.vtolRotorParts) {
 				names.add(part.part());
 			}
+			for (var part : state.controlSurfaces) {
+				names.add(part.part());
+			}
+			// Groups moving with a toggle part (asset.PartLinks) - left out of the static body, drawn on their own.
+			names.addAll(state.linkedPartMatrices.keySet());
+			// nav_light_parts' lamps - drawn on their own (full bright while lit).
+			names.addAll(state.navLightGroups);
 			return names;
 		});
+	}
+
+	/** The groups a part list of the definition draws itself (unlike tudursvehiclemod$getAnimatedGroupNames(), without the linked plain body groups) - a linked group among them gets its toggle part's movement inside its own loop; the rest are drawn as linked body geometry. Only asked when the vehicle has links. */
+	private static java.util.Set<String> tudursvehiclemod$getOwnPartNames(VehicleRenderState state) {
+		return tudursvehiclemod$partCaches(OWN_PART_NAMES_CACHE).computeIfAbsent(tudursvehiclemod$partCacheKey(state), unused -> {
+			java.util.Set<String> names = new java.util.HashSet<>();
+			state.spinningParts.forEach(part -> names.add(part.part()));
+			state.toggleParts.forEach(part -> names.add(part.part()));
+			state.weaponParts.forEach(part -> names.add(part.part()));
+			state.ammoParts.forEach(part -> names.add(part.part()));
+			state.wheelParts.forEach(part -> names.add(part.part()));
+			state.steeringWheelParts.forEach(part -> names.add(part.part()));
+			state.crawlerTracks.forEach(part -> names.add(part.part()));
+			state.trackRollerParts.forEach(part -> names.add(part.part()));
+			state.vtolRotorParts.forEach(part -> names.add(part.part()));
+			state.controlSurfaces.forEach(part -> names.add(part.part()));
+			return names;
+		});
+	}
+
+	private static final java.util.Map<net.minecraft.resources.ResourceLocation, java.util.Set<String>> OWN_PART_NAMES_CACHE = new java.util.HashMap<>();
+
+	/** A part moving with a toggle part (asset.PartLinks): that movement first - the outer transform - so whatever the part does itself happens on the moved wing, about its own (moved) pivot. Nothing for any other part. */
+	private static void tudursvehiclemod$applyLinkedParent(VehicleRenderState state, String part, PoseStack matrices) {
+		org.joml.Matrix4f matrix = state.linkedPartMatrices.get(part);
+		if (matrix != null) {
+			matrices.last().pose().mul(matrix);
+			matrices.last().normal().mul(matrix.normal(new org.joml.Matrix3f()));
+		}
 	}
 
 	/** One placement (position + rotation) of a CrawlerTrackPart's own single link model, along its own path. */

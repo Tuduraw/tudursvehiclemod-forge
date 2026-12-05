@@ -404,6 +404,16 @@
   {
    "find": "(FabricDefaultAttributeRegistry\\.register\\(\\s*[^;]*?), ([\\w.]+)\\.createAttributes\\(\\)\\);",
    "replace": "\\1, \\2::createAttributes);"
+  },
+  {
+   "_why": "1.21.11 split the RenderType factories into rendertype.RenderTypes; 1.20.1 has them on RenderType itself (eyes, entityCutout, ...)",
+   "find": "^import net\\.minecraft\\.client\\.renderer\\.rendertype\\.RenderTypes;\\n",
+   "replace": ""
+  },
+  {
+   "_why": "see above",
+   "find": "\\b(?:net\\.minecraft\\.client\\.renderer\\.rendertype\\.)?RenderTypes\\.",
+   "replace": "net.minecraft.client.renderer.RenderType."
   }
  ]
 }

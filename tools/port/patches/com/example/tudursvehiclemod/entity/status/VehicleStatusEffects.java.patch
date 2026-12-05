@@ -1,0 +1,11 @@
+--- a/com/example/tudursvehiclemod/entity/status/VehicleStatusEffects.java
++++ b/com/example/tudursvehiclemod/entity/status/VehicleStatusEffects.java
+@@ -569,7 +569,7 @@
+ 	private boolean isOnBlocks() {
+ 		net.minecraft.world.phys.AABB box = this.vehicle.getBoundingBox();
+ 		net.minecraft.world.phys.AABB below = new net.minecraft.world.phys.AABB(box.minX, box.minY - 0.5, box.minZ, box.maxX, box.minY + 0.05, box.maxZ);
+-		return !this.vehicle.level().noBlockCollision(this.vehicle, below);
++		return this.vehicle.level().getBlockCollisions(this.vehicle, below).iterator().hasNext();
+ 	}
+ 
+ 	private static Item repairItem(StatusEffectValues values) {

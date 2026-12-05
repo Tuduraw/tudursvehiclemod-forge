@@ -8,16 +8,20 @@ import net.minecraft.resources.ResourceLocation;
 public final class VehicleRegistry {
 
 	private static Map<ResourceLocation, VehicleDefinition> DEFINITIONS = Map.of();
+	/** Counts setAll() calls - something that keeps what it works out from the definitions (client.render.VehicleEntityRenderer's part caches) starts again when it changes. */
+	private static volatile int generation;
 
 	private VehicleRegistry() {}
 
 	public static void setAll(Map<ResourceLocation, VehicleDefinition> definitions) {
 		DEFINITIONS = Map.copyOf(definitions);
+		generation++;
 		// /reload reads the models again: every in-memory model cache is dropped first (they used to last until the game was restarted, so an edited OBJ never showed up in hit detection). The track roller cache files on disk are kept - see ServerObjModelTrackRollerBounds.clearCache().
 		ServerObjModelHitboxes.clearCaches();
 		ServerObjModelTrackRollerBounds.clearCache();
 		ServerObjModelZExtent.clearCache();
 		com.example.tudursvehiclemod.entity.AbstractVehicleEntity.tudursvehiclemod$clearDefinitionCaches();
+		BellyLandingOffsets.clearResolved();
 		// Per a further direct request: every UNIQUE model (several
 		// vehicles can share the same one -.distinct() below avoids
 		// redundant work for those) is now pregenerated in PARALLEL rather
@@ -45,6 +49,8 @@ public final class VehicleRegistry {
 					ServerObjModelHitboxes.tudursvehiclemod$pregenerate(model);
 					ServerObjModelTrackRollerBounds.tudursvehiclemod$pregenerate(model);
 				});
+		// Belly landing offsets go by vehicle (a vehicle file's own value, or its model's landing gear parts), each recorded in its own generated file.
+		DEFINITIONS.keySet().stream().parallel().forEach(BellyLandingOffsets::pregenerate);
 	}
 
 	public static Optional<VehicleDefinition> get(ResourceLocation id) {
@@ -77,6 +83,11 @@ public final class VehicleRegistry {
 			}
 		}
 		return Optional.empty();
+	}
+
+	/** How many times the definitions have been (re)loaded - see generation. */
+	public static int generation() {
+		return generation;
 	}
 
 	public static Map<ResourceLocation, VehicleDefinition> getAll() {

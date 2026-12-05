@@ -1,6 +1,27 @@
 --- a/com/example/tudursvehiclemod/entity/AbstractVehicleEntity.java
 +++ b/com/example/tudursvehiclemod/entity/AbstractVehicleEntity.java
-@@ -1879,7 +1879,7 @@
+@@ -45,6 +45,11 @@
+ /** Shared behaviour for every vehicle entity: which VehicleDefinition it uses, seat placement, mounting, and NBT/tracked-data plumbing. */
+ public abstract class AbstractVehicleEntity extends Entity implements MeshedEntity, net.minecraft.world.Container,
+ 		net.minecraft.world.MenuProvider {
++	/** 1.20.1: Entity has no public getRandom() (LivingEntity does). */
++	public net.minecraft.util.RandomSource getRandom() {
++		return this.random;
++	}
++
+ 
+ 	private static final EntityDataAccessor<String> VEHICLE_ID =
+ 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.STRING);
+@@ -1487,7 +1492,7 @@
+ 	/** Client side: what the vehicle's status effects look like - flames and smoke for a fire (more, the more severe), smoke from a failing engine, bubbles from flooding, dripping fuel from a leak. At random points of its box, a few a tick. */
+ 	private void tudursvehiclemod$spawnStatusParticles() {
+ 		net.minecraft.world.phys.AABB box = this.getBoundingBox();
+-		net.minecraft.util.RandomSource random = this.getRandom();
++		net.minecraft.util.RandomSource random = this.random;
+ 		int fire = this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.FIRE);
+ 		for (int i = 0; i < fire; i++) {
+ 			double x = Mth.lerp(random.nextDouble(), box.minX, box.maxX);
+@@ -2103,7 +2108,7 @@
  
  	/** Ends player's remote control if they have one (their body goes back to the station, as ending control normally does). For a logout or server stop, before the player is saved - see mixin.RemoteControlLogoutMixin. */
  	public static void tudursvehiclemod$endRemoteControlOf(net.minecraft.server.level.ServerPlayer player) {
@@ -9,7 +30,7 @@
  				&& player.getUUID().equals(vehicle.remoteControllerId)) {
  			vehicle.tudursvehiclemod$tryExitRemoteControl();
  		}
-@@ -1913,7 +1913,7 @@
+@@ -2137,7 +2142,7 @@
  		this.entityData.set(REMOTE_CONTROLLER_UUID, player.getUUID().toString());
  		if (this.level() instanceof net.minecraft.server.level.ServerLevel serverWorld) {
  			player.teleportTo(serverWorld, this.getX(), this.getY(), this.getZ(),
@@ -18,7 +39,7 @@
  		}
  		// This vehicle's own remote controller must
  		// ALWAYS end up in the pilot seat (seat 0) specifically -
-@@ -1938,7 +1938,7 @@
+@@ -2162,7 +2167,7 @@
  			return;
  		}
  		if (this.level() instanceof net.minecraft.server.level.ServerLevel serverWorld
@@ -27,7 +48,7 @@
  				&& player.getVehicle() == this) {
  			player.stopRiding();
  		} else {
-@@ -1992,29 +1992,23 @@
+@@ -2216,29 +2221,23 @@
  	/** See ExternalMotionController. Null (the default) = the vehicle's own physics. */
  	private ExternalMotionController externalMotionController;
  	/** Handed to vanilla while an external controller is installed on the client, so the server's position packets are stored there and never applied: the client computes the same pose itself, and snapping to the (one network delay older) server position every few ticks would make the motion jerk. */
@@ -62,7 +83,7 @@
  	}
  
  	/** Places this vehicle exactly at pos with the given body attitude (the same Ry(-yaw)*Rx(pitch)*Rz(roll) convention as tudursvehiclemod$getBodyOrientation()), for an ExternalMotionController. Moves without collision; the velocity is set to the distance moved so anything reading it (sounds, effects, a rider's view) sees the real speed. Yaw and roll are kept continuous with their previous values (no jump from 180 to -180), so render interpolation stays smooth. AircraftEntity overrides this to set its attitude quaternion directly. */
-@@ -3479,7 +3473,7 @@
+@@ -3986,7 +3985,7 @@
  		// to treat them as seat 0's own occupant, matching "operates
  		// exactly like actually being aboard and piloting it".
  		if (seatIndex == 0 && this.remoteControllerId != null
@@ -71,7 +92,7 @@
  			return remoteController;
  		}
  		return null;
-@@ -5206,7 +5200,7 @@
+@@ -5919,7 +5918,7 @@
  				candidates.add(candidate);
  			}
  		}
@@ -80,7 +101,7 @@
  		int fallStepX = fallDirection.getStepX();
  		int fallStepZ = fallDirection.getStepZ();
  		net.minecraft.world.level.block.state.properties.Property<net.minecraft.core.Direction.Axis> axisProperty =
-@@ -7128,7 +7122,7 @@
+@@ -7889,7 +7888,7 @@
  						// No longer requires a passenger at all - an UNMANNED, glide-released Carrier aircraft (see AircraftEntity's own tudursvehiclemod$updateCarrierReturnToBase() doc: it turns off drone control after its own last landing waypoint and relies on THIS exact mechanism for its own recovery) would otherwise never actually be recovered here, since it has no passenger by definition.
  						// Per a bug this review surfaced: without the previous passenger requirement, a freshly-launched (unmanned) aircraft - still near AddWeapon and likely still slow in its own first few ticks after spawning - could satisfy both the radius and speed conditions immediately, getting swept right back into ammo before it ever actually got a chance to fly its own route at all. Excludes any candidate still within its own spawn-grace window (the same one already used elsewhere to stabilize a freshly-spawned aircraft).
  						// Each zone's own Box already scopes this search to a cube around that zone's own center/radius (unchanged from the original AddWeapon-only behavior, not a true sphere check - see this method's own doc) - no further per-zone distance check needed here beyond the Box itself.
@@ -89,7 +110,7 @@
  								&& aircraftCandidate.getDefinition().equals(maybeAircraftDef.get())
  								&& aircraftCandidate.getDeltaMovement().lengthSqr() < CARRIER_ESSENTIALLY_LANDED_SPEED_SQ)) {
  					recoveredAircraft = (AircraftEntity) nearby;
-@@ -7199,7 +7193,7 @@
+@@ -7960,7 +7959,7 @@
  	/** An AircraftEntity they're actively piloting under Carrier control switches them back to their own recorded mothership seat (see AircraftEntity's own carrierMothershipUuid/carrierMothershipSeatIndex doc); any other seat with a linked aircraft (see carrierLinkedAircraftBySeat's own doc) switches them INTO that aircraft's own pilot seat instead. Silently does nothing (no error, no message) if the target vehicle/seat is no longer valid (aircraft already gone, mothership already gone, target seat already occupied by someone else) - same "unconfigured/unavailable falls back to inert" convention as this project's other opportunistic, not-strictly-validated actions. */
  	public static void tudursvehiclemod$toggleCarrierSeat(ServerPlayer player) {
  		AbstractVehicleEntity currentVehicle = tudursvehiclemod$getEffectiveVehicle(player);
@@ -98,7 +119,7 @@
  			return;
  		}
  		if (currentVehicle.tudursvehiclemod$isLaunchedCraftPlayerControlled()) {
-@@ -8807,7 +8801,8 @@
+@@ -9568,7 +9567,8 @@
  		for (Entity passenger : passengers) {
  			this.tudursvehiclemod$pendingPassengerTurns.merge(passenger, -yawDelta, Float::sum);
  			if (passenger != controller && passenger instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
@@ -108,7 +129,7 @@
  			}
  		}
  	}
-@@ -8830,7 +8825,6 @@
+@@ -9591,7 +9591,6 @@
  	}
  
  	/** Places each passenger at the seat with the same index as their mount order. */
@@ -116,7 +137,7 @@
  	protected Vec3 getPassengerAttachmentPoint(Entity passenger, EntityDimensions dimensions, float scaleFactor) {
  		VehicleDefinition def = getDefinition();
  		int index = this.tudursvehiclemod$getAssignedSeatIndex(passenger);
-@@ -8838,7 +8832,7 @@
+@@ -9599,7 +9598,7 @@
  			SeatDefinition seat = def.seats().get(index);
  			return new Vec3(seat.offsetX(), seat.offsetY(), seat.offsetZ()).scale(def.scale());
  		}

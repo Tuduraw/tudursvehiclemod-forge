@@ -1,0 +1,11 @@
+--- a/com/example/tudursvehiclemod/client/render/ProjectileGlowRenderer.java
++++ b/com/example/tudursvehiclemod/client/render/ProjectileGlowRenderer.java
+@@ -182,7 +182,7 @@
+ 
+ 	private static void vertex(VertexConsumer consumer, Matrix4f m, float x, float y, float z, int color, float u, float v) {
+ 		Vector3f p = m.transformPosition(x, y, z, new Vector3f());
+-		consumer.vertex(p.x, p.y, p.z, color, u, v, OverlayTexture.NO_OVERLAY, FULL_BRIGHT, 0f, 1f, 0f);
++		consumer.vertex(p.x, p.y, p.z, ((color >> 16) & 0xFF) / 255f, ((color >> 8) & 0xFF) / 255f, (color & 0xFF) / 255f, ((color >>> 24) & 0xFF) / 255f, u, v, OverlayTexture.NO_OVERLAY, FULL_BRIGHT, 0f, 1f, 0f);
+ 	}
+ 
+ 	/** The colour with its RGB scaled by its own alpha and by strength - additive blending ignores alpha, so strength has to darken the colour itself. */

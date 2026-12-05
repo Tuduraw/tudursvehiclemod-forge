@@ -74,6 +74,11 @@ public final class ForgeClientEvents {
 				ClientWorldEvents.AFTER_CLIENT_WORLD_CHANGE.invoker().afterWorldChange(Minecraft.getInstance(), level);
 			}
 		});
+		forgeBus.addListener((net.minecraftforge.event.entity.EntityJoinLevelEvent e) -> {
+			if (e.getLevel() instanceof ClientLevel level) {
+				com.example.tudursvehiclemod.compat.fabric.fabric.api.client.event.lifecycle.v1.ClientEntityEvents.ENTITY_LOAD.invoker().onLoad(e.getEntity(), level);
+			}
+		});
 		forgeBus.addListener((ClientPlayerNetworkEvent.LoggingIn e) ->
 				ClientPlayConnectionEvents.JOIN.invoker().onPlayReady(e.getPlayer().connection, null, Minecraft.getInstance()));
 		forgeBus.addListener((ClientPlayerNetworkEvent.LoggingOut e) -> {

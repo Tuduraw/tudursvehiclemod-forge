@@ -1,0 +1,21 @@
+--- a/com/example/tudursvehiclemod/asset/DamageZone.java
++++ b/com/example/tudursvehiclemod/asset/DamageZone.java
+@@ -27,9 +27,16 @@
+  * <p>Kept beside the definitions rather than in VehicleDefinition itself (VehicleDefinitionReloadListener reads the list from the same file), so the definition record - which addons build directly - doesn't change. Server side only. */
+ public record DamageZone(List<Float> center, List<Float> size, float damageFactor, float minDamage, java.util.Optional<String> part) {
+ 
++	/** 1.20.1's DataFixerUpper has no listOf(min, max). */
++	private static final Codec<List<Float>> THREE_FLOATS = Codec.FLOAT.listOf().flatXmap(DamageZone::checkThree, DamageZone::checkThree);
++
++	private static com.mojang.serialization.DataResult<List<Float>> checkThree(List<Float> l) {
++		return l.size() == 3 ? com.mojang.serialization.DataResult.success(l) : com.mojang.serialization.DataResult.error(() -> "expected 3 values");
++	}
++
+ 	public static final Codec<DamageZone> CODEC = RecordCodecBuilder.create(instance -> instance.group(
+-			Codec.FLOAT.listOf(3, 3).fieldOf("center").forGetter(DamageZone::center),
+-			Codec.FLOAT.listOf(3, 3).fieldOf("size").forGetter(DamageZone::size),
++			THREE_FLOATS.fieldOf("center").forGetter(DamageZone::center),
++			THREE_FLOATS.fieldOf("size").forGetter(DamageZone::size),
+ 			Codec.FLOAT.optionalFieldOf("damage_factor", 1.0f).forGetter(DamageZone::damageFactor),
+ 			Codec.FLOAT.optionalFieldOf("min_damage", 0.0f).forGetter(DamageZone::minDamage),
+ 			Codec.STRING.optionalFieldOf("part").forGetter(DamageZone::part)

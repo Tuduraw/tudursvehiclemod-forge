@@ -1,11 +1,47 @@
 --- a/com/example/tudursvehiclemod/entity/projectile/VehicleProjectileEntity.java
 +++ b/com/example/tudursvehiclemod/entity/projectile/VehicleProjectileEntity.java
-@@ -794,7 +794,12 @@
+@@ -405,9 +405,9 @@
+ 	/** The entity id of the vehicle that fired this round (-1: none), where the round left it - its spawn point from the vehicle's position, in the vehicle's own (body) frame - and the spawn point itself (world; floats - centimetres off only tens of thousands of blocks out). Set once when fired (tudursvehiclemod$recordLaunch()); a client uses them to show the round leaving the muzzle where it SEES the vehicle, and to tell how long ago it was fired from how far it has come (client.render.ProjectileLaunchCompensation). */
+ 	protected static final net.minecraft.network.syncher.EntityDataAccessor<Integer> LAUNCH_VEHICLE =
+ 			net.minecraft.network.syncher.SynchedEntityData.defineId(VehicleProjectileEntity.class, net.minecraft.network.syncher.EntityDataSerializers.INT);
+-	protected static final net.minecraft.network.syncher.EntityDataAccessor<org.joml.Vector3fc> LAUNCH_OFFSET =
++	protected static final net.minecraft.network.syncher.EntityDataAccessor<org.joml.Vector3f> LAUNCH_OFFSET =
+ 			net.minecraft.network.syncher.SynchedEntityData.defineId(VehicleProjectileEntity.class, net.minecraft.network.syncher.EntityDataSerializers.VECTOR3);
+-	protected static final net.minecraft.network.syncher.EntityDataAccessor<org.joml.Vector3fc> LAUNCH_POINT =
++	protected static final net.minecraft.network.syncher.EntityDataAccessor<org.joml.Vector3f> LAUNCH_POINT =
+ 			net.minecraft.network.syncher.SynchedEntityData.defineId(VehicleProjectileEntity.class, net.minecraft.network.syncher.EntityDataSerializers.VECTOR3);
+ 
+ 	/** Records the vehicle firing this round and the muzzle in its frame (LAUNCH_VEHICLE, LAUNCH_OFFSET) - call once the round is at its spawn point, before it's added to the world. Server side. */
+@@ -576,11 +576,12 @@
+ 
+ 	/** The single choke point every removal funnels through - every discard() call site (onEntityHit/onBlockHit/updateWaterContactExplosion/updateExplosionAltitude/updateTimeFuse/updateImpactFuse), but also a chunk unloading and a dimension change, which never reach remove() (they call setRemoved() directly, which ends here; this used to be a remove() override, so those paths skipped it all). Decrements ACTIVE_COUNT, releases TV control (see tudursvehiclemod$releaseTvControl()'s own doc) and releases this projectile's force-loaded chunks, whatever the reason: a projectile can't be restored from a save (see tudursvehiclemod$discardIfRestoredFromSave()'s own doc), so there's nothing to keep them forced for. Server side only; guarded so it runs once. */
+ 	@Override
+-	public void onRemoval(net.minecraft.world.entity.Entity.RemovalReason reason) {
++	public void onRemovedFromWorld() {
++		net.minecraft.world.entity.Entity.RemovalReason reason = this.getRemovalReason() != null ? this.getRemovalReason() : net.minecraft.world.entity.Entity.RemovalReason.UNLOADED_TO_CHUNK;
+ 		if (this instanceof VehicleModelProjectileEntity modelProjectile) {
+ 			com.example.tudursvehiclemod.entity.FarVehicleSync.forgetProjectile(modelProjectile);
+ 		}
+-		super.onRemoval(reason);
++		super.onRemovedFromWorld();
+ 		if (this.tudursvehiclemod$removalHandled || !(this.level() instanceof ServerLevel)) {
+ 			return;
+ 		}
+@@ -974,7 +975,7 @@
+ 		this.setDeltaMovement(velocity);
+ 		if (this.level().isClientSide()) {
+ 			if (this.tickCount % 4 == 0) {
+-				this.level().addParticle(net.minecraft.core.particles.ParticleTypes.WHITE_SMOKE, this.getX(), this.getY() + 0.1, this.getZ(),
++				this.level().addParticle(net.minecraft.core.particles.ParticleTypes.SMOKE, this.getX(), this.getY() + 0.1, this.getZ(),
+ 						(this.random.nextDouble() - 0.5) * 0.02, 0.03, (this.random.nextDouble() - 0.5) * 0.02);
+ 			}
+ 			return;
+@@ -1000,7 +1001,12 @@
  	}
  
  	@Override
 -	protected double getGravity() {
-+	protected float getGravity() {
++	public float getGravity() {
 +		return (float) this.tvm$getGravity();
 +	}
 +

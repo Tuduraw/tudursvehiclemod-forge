@@ -43,4 +43,23 @@ public final class ByteBufCodecs {
 			return out;
 		});
 	}
+
+	/** 1.21's ByteBufCodecs.map(). */
+	public static <B extends FriendlyByteBuf, K, V, M extends java.util.Map<K, V>> StreamCodec<B, M> map(java.util.function.IntFunction<? extends M> factory, StreamCodec<? super B, K> keyCodec, StreamCodec<? super B, V> valueCodec) {
+		return StreamCodec.of((buf, map) -> {
+			buf.writeVarInt(map.size());
+			map.forEach((k, v) -> {
+				keyCodec.encode(buf, k);
+				valueCodec.encode(buf, v);
+			});
+		}, buf -> {
+			int n = buf.readVarInt();
+			M out = factory.apply(n);
+			for (int i = 0; i < n; i++) {
+				K k = keyCodec.decode(buf);
+				out.put(k, valueCodec.decode(buf));
+			}
+			return out;
+		});
+	}
 }

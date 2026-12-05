@@ -23,7 +23,6 @@ import com.example.tudursvehiclemod.compat.fabric.fabric.api.client.rendering.v1
 import com.example.tudursvehiclemod.compat.fabric.fabric.api.resource.ResourceManagerHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.entity.ThrownItemRenderer;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.PackType;
 import org.lwjgl.glfw.GLFW;
@@ -46,6 +45,8 @@ public class VehicleModClient implements ClientModInitializer {
 	/** MC Heli's own multi-CameraPosition doc - see AbstractVehicleEntity's own tudursvehiclemod$cycleCameraPosition() doc for why this needs its own key rather than reusing 'H', which MC Heli itself does but which this project had already assigned to hatch/canopy toggle. */
 	private static KeyMapping cameraSwitchKey;
 	private static KeyMapping gearToggleKey;
+	/** Repairs the vehicle's worst status effect by hand (entity.status.VehicleStatusEffects.requestManualRepair()) - or stops the repair under way. */
+	private static KeyMapping statusRepairKey;
 	private static KeyMapping droneRecordingToggleKey;
 	private static KeyMapping vtolModeToggleKey;
 	/** Dispenses this vehicle's own flares/countermeasures. */
@@ -193,6 +194,8 @@ public class VehicleModClient implements ClientModInitializer {
 	public void onInitializeClient() {
 		// A-11: every per-session client state is reset when leaving a server, joining one and changing dimension. A TV missile or remote control still active at a disconnect used to stay "active" into every later world - the view stayed locked, since the end notice never came (the server sends it only within the missile's own world).
 		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(() -> tudursvehiclemod$resetSessionState()));
+		// Leaving a server: the next one sends its own speed multiplier (one without this mod's payloads never does - 1). Not on a world change, which the server doesn't resend it for.
+		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> com.example.tudursvehiclemod.entity.VehicleSpeedScaling.setClientSettings(null));
 		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> tudursvehiclemod$resetSessionState());
 		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.event.lifecycle.v1.ClientWorldEvents.AFTER_CLIENT_WORLD_CHANGE.register((client, world) -> tudursvehiclemod$resetSessionState());
 		config = VehicleModConfig.load();
@@ -248,7 +251,8 @@ public class VehicleModClient implements ClientModInitializer {
 		}
 
 		// Weapon projectiles piggyback on vanilla's "flying item" renderer (same one snowballs/eggs use).
-		EntityRendererRegistry.register(ModEntityTypes.VEHICLE_PROJECTILE, ThrownItemRenderer::new);
+		// The thrown-item sprite as before, plus tracer and flare glows (VehicleBulletRenderer, asset.WeaponEffects).
+		EntityRendererRegistry.register(ModEntityTypes.VEHICLE_PROJECTILE, com.example.tudursvehiclemod.client.render.VehicleBulletRenderer::new);
 		EntityRendererRegistry.register(ModEntityTypes.VEHICLE_MODEL_PROJECTILE,
 				com.example.tudursvehiclemod.client.render.VehicleProjectileRenderer::new);
 
@@ -421,6 +425,14 @@ public class VehicleModClient implements ClientModInitializer {
 				"key.tudursvehiclemod.gear_toggle",
 				InputConstants.Type.KEYSYM,
 				GLFW.GLFW_KEY_G,
+				category
+		));
+
+		// Repairs a status effect (fire, flooding, engine failure, fuel leak) by hand: Backspace by default - every letter key is already taken by this mod, its addons or the game.
+		statusRepairKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.tudursvehiclemod.status_repair",
+				InputConstants.Type.KEYSYM,
+				GLFW.GLFW_KEY_BACKSPACE,
 				category
 		));
 
@@ -712,6 +724,13 @@ public class VehicleModClient implements ClientModInitializer {
 				}
 			}
 
+			// Server-decided: it checks the vehicle stands still and the player has the repair item (entity.status.VehicleStatusEffects.requestManualRepair()).
+			if (statusRepairKey.consumeClick()) {
+				if (client.player != null && client.player.getVehicle() instanceof com.example.tudursvehiclemod.entity.AbstractVehicleEntity) {
+					ClientPlayNetworking.send(new com.example.tudursvehiclemod.network.StatusRepairPayload());
+				}
+			}
+
 			if (openVehicleMenuKey.consumeClick()) {
 				if (client.player != null && tudursvehiclemod$getClientEffectiveVehicle(client.player) != null) {
 					ClientPlayNetworking.send(new com.example.tudursvehiclemod.network.OpenVehicleMenuPayload());
@@ -719,7 +738,13 @@ public class VehicleModClient implements ClientModInitializer {
 			}
 
 			if (gearToggleKey.consumeClick()) {
-				if (client.player != null
+				if (freeLookKey.isDown()) {
+					// Alt + the gear key: an aircraft's standby mode (AircraftEntity.tudursvehiclemod$toggleStandby()) - decided by the server (which may refuse: not on the ground), and synced back.
+					if (client.player != null
+							&& tudursvehiclemod$getClientEffectiveVehicle(client.player) instanceof com.example.tudursvehiclemod.entity.AircraftEntity) {
+						ClientPlayNetworking.send(new com.example.tudursvehiclemod.network.StandbyTogglePayload());
+					}
+				} else if (client.player != null
 						&& ((Object) tudursvehiclemod$getClientEffectiveVehicle(client.player)) instanceof com.example.tudursvehiclemod.entity.AbstractVehicleEntity vehicle) {
 					// CRITICAL: also toggle directly on the client's own local copy, not just send it to the server.
 					vehicle.toggleLandingGear();
@@ -984,6 +1009,10 @@ public class VehicleModClient implements ClientModInitializer {
 		com.example.tudursvehiclemod.client.AddonLangLoader.register();
 
 		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(
+				com.example.tudursvehiclemod.network.StatusEffectEventPayload.ID, (payload, context) ->
+						context.client().execute(() -> StatusEffectNotifications.show(context.client(), payload)));
+
+		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(
 				com.example.tudursvehiclemod.network.WeaponFireSoundPayload.ID, (payload, context) ->
 						context.client().execute(() -> com.example.tudursvehiclemod.client.sound.WeaponFireSoundManager.play(
 								payload.soundName(), new net.minecraft.world.phys.Vec3(payload.x(), payload.y(), payload.z()),
@@ -1057,6 +1086,15 @@ public class VehicleModClient implements ClientModInitializer {
 										payload.mainHand(), context.player().getItemInHand(hand)));
 							}
 						}));
+
+		// Vehicles beyond the entity range, over an LOD mod's distant terrain (renderFarVehicles).
+		com.example.tudursvehiclemod.client.farvehicle.FarVehicleProxies.register();
+
+		// The server's vehicle speed multipliers, so this client moves vehicles at the same speeds the server does.
+		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(
+				com.example.tudursvehiclemod.network.ServerSettingsSyncPayload.ID, (payload, context) ->
+					context.client().execute(() -> com.example.tudursvehiclemod.entity.VehicleSpeedScaling.setClientSettings(
+							new com.example.tudursvehiclemod.entity.VehicleSpeedScaling.Settings(payload.vehicleSpeedMultiplier(), payload.vehicleSpeedMultiplierByType()))));
 
 		com.example.tudursvehiclemod.compat.fabric.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(
 				com.example.tudursvehiclemod.network.DroneStickNameOpenPayload.ID, (payload, context) ->

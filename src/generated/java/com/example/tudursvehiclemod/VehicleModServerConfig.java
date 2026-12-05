@@ -83,6 +83,63 @@ public final class VehicleModServerConfig {
 	/** Fire Support Center: the largest relative coordinate (blocks, each axis) the center's screen accepts for a target. Defaults to 4096. */
 	public int fireSupportMaxDistance = 4096;
 
+	/** Aircraft flying themselves (CAS strikes, carrier aircraft, drones, formations) steer clear of the other vehicles around them - wingmen, their mothership - taking each as a box the size of its model (entity.CollisionAvoidance). On by default. */
+	public boolean autopilotCollisionAvoidance = true;
+
+	/** Status effects (fire, flooding, engine failure, fuel leak - entity.status): "difficulty" (casual / easy / normal / hard / realistic / custom - StatusEffectDifficulty) and the "custom" values used when it is "custom" (entity.status.StatusEffectValues). A world can have its own instead ("/tvm statuseffects world <difficulty>" - StatusEffectSettings). Read fresh, so a change applies at once. */
+	public com.example.tudursvehiclemod.entity.status.StatusEffectSettings.Block statusEffects = new com.example.tudursvehiclemod.entity.status.StatusEffectSettings.Block();
+
+	/** Landing gear lowers itself the moment a player-flown aircraft or helicopter touches down (the old behaviour). Off by default: the pilot lowers it (G), and an aircraft landing with its gear up belly-lands (bellyLanding* below). Aircraft flying themselves (CAS, carrier aircraft, drones, an aircraft nobody flies) always lower it on touching down. */
+	public boolean autoDeployLandingGear = false;
+
+	/** A player-flown aircraft (AircraftEntity, VTOL included) with a landing gear part touching solid ground with its gear not fully down takes this fraction of its max health in damage, plus bellyLandingSpeedDamage per block/tick of its speed, and gets the belly landing status effect (no control until repaired by hand - entity.status.StatusEffectType.BELLY_LANDING). Not with autoDeployLandingGear on. */
+	public double bellyLandingDamageFraction = 0.1;
+
+	/** See bellyLandingDamageFraction: the extra damage, as a fraction of max health per block/tick (72 km/h) of the aircraft's speed when it touched down. */
+	public double bellyLandingSpeedDamage = 0.15;
+
+	/** Destroyed aircraft (AircraftEntity, VTOL included) can be wrecked beyond that into a crash: out of control, falling fast in one of several ways at random (a vertical dive, a spin, a rolling dive, an explosion in mid-air), then exploding where it comes down. A destroyed aircraft in the air goes into a crash once it takes aircraftCrashDamageFraction of its max health more damage, or straight away when the hit that destroyed it went that far beyond its remaining health - or, at aircraftDirectCrashChance, anyway. On by default. */
+	public boolean aircraftCrashEnabled = true;
+
+	/** See aircraftCrashEnabled: how much more damage (a fraction of max health) a destroyed aircraft takes before it crashes. */
+	public double aircraftCrashDamageFraction = 0.2;
+
+	/** See aircraftCrashEnabled: the chance (0-1) that an aircraft destroyed in the air goes straight into a crash even when the hit wasn't big enough to. */
+	public double aircraftDirectCrashChance = 0.25;
+
+	/** Tells players about vehicles beyond the range the game sends entities in, so that clients with an LOD mod (and renderFarVehicles on) can draw them over its distant terrain (entity.FarVehicleSync). Off by default: it lets players see where far-away vehicles are. */
+	public boolean farVehicleSyncEnabled = false;
+
+	/** The furthest (blocks) a vehicle is told about, whatever a client asks for. */
+	public int farVehicleSyncMaxDistance = 2048;
+
+	/** How often (ticks) each player is sent the far vehicles; the client moves them on smoothly in between. */
+	public int farVehicleSyncIntervalTicks = 10;
+
+	/** The most far vehicles sent to one player at a time - the nearest ones. */
+	public int farVehicleSyncMaxCount = 64;
+
+	/** The most far projectiles (missiles, bombs, shells - those drawn with a model, bullet_model; plain bullets aren't sent) sent to one player at a time, nearest first, with far vehicle sync on; 0 for none. */
+	public int farVehicleSyncMaxProjectiles = 64;
+
+	/** How often (ticks) each player is sent the far projectiles - more often than vehicles, as they move fast and end suddenly. */
+	public int farVehicleSyncProjectileIntervalTicks = 4;
+
+	/** Multiplies every vehicle's top speed (entity.VehicleSpeedScaling): max_speed, and the other speeds a vehicle gives in absolute terms (SweepWingSpeed, dive_max_speed, a catapult launch's speed boost). Acceleration, turning and the rest of a vehicle's handling stay as defined. 1.0 (the default) is unchanged; values under 0.05 are used as 0.05. Applies immediately, and is sent to players' clients (which move vehicles too). */
+	public double vehicleSpeedMultiplier = 1.0;
+
+	/** Vehicle speed multipliers for particular entity types, in place of vehicleSpeedMultiplier for those types (entity.VehicleSpeedScaling). Keyed by entity type id - "tudursvehiclemod:aircraft", or just "aircraft" for this mod's own types (helicopter, car, ship, submarine, aircraft, vtol); an addon's vehicle types by their own ids. Empty by default: every type uses vehicleSpeedMultiplier. */
+	public java.util.Map<String, Double> vehicleSpeedMultiplierByType = new java.util.LinkedHashMap<>();
+
+	/** Multiplies the damage this mod's weapons do when a projectile hits an entity or a vehicle (entity.DamageScaling). 1.0 (the default) is the damage each weapon file sets; 0 means no damage - a hit only knocks a living target back. Crash, collision and drowning damage isn't affected. Applies immediately. */
+	public double weaponDamageMultiplier = 1.0;
+
+	/** Multiplies the damage explosions from this mod's weapons and destroyed vehicles do to entities and vehicles (entity.DamageScaling). 1.0 (the default) is unchanged; 0 means no damage - the blast only pushes entities away (like TNT under water, whose blast only shoves). How far the blast reaches stays the same. Applies immediately. */
+	public double explosionBlastMultiplier = 1.0;
+
+	/** Multiplies how far explosions from this mod's weapons and destroyed vehicles break blocks (and set fire), separately from their blast (entity.DamageScaling). 1.0 (the default) is unchanged; 0 means no blocks are broken and no fire is set. Only explosions that would break blocks at all are affected (ExplosionBlock = 0 in the weapon file, the mobGriefing rule). Applies immediately. */
+	public double explosionBlockMultiplier = 1.0;
+
 	/** Exposed so VehicleMod's own startup log can state exactly where this file actually lives - the resolved path isn't necessarily obvious. */
 	public static Path getConfigPath() {
 		return CONFIG_PATH;
@@ -99,29 +156,20 @@ public final class VehicleModServerConfig {
 	}
 
 	private static VehicleModServerConfig load() {
-		if (Files.exists(CONFIG_PATH)) {
-			try (Reader reader = Files.newBufferedReader(CONFIG_PATH, StandardCharsets.UTF_8)) {
-				VehicleModServerConfig loaded = GSON.fromJson(reader, VehicleModServerConfig.class);
-				if (loaded != null) {
-					return loaded;
-				}
-			} catch (IOException | RuntimeException ignored) {
-				// Malformed or unreadable - falls through to defaults below.
-			}
+		// A file from an older version gets the settings added since then, with their defaults (ConfigFiles.load()).
+		VehicleModServerConfig loaded = com.example.tudursvehiclemod.ConfigFiles.load(CONFIG_PATH, GSON, VehicleModServerConfig.class);
+		if (loaded != null) {
+			return loaded;
 		}
+		// Missing, malformed or unreadable - defaults.
 		VehicleModServerConfig defaults = new VehicleModServerConfig();
 		defaults.save();
 		return defaults;
 	}
 
 	public void save() {
-		try {
-			Files.createDirectories(CONFIG_PATH.getParent());
-			try (Writer writer = Files.newBufferedWriter(CONFIG_PATH, StandardCharsets.UTF_8)) {
-				GSON.toJson(this, writer);
-			}
-		} catch (IOException ignored) {
-			// Not being able to write the config is not worth crashing over.
-		}
+		// Keeps settings in the file this version doesn't know (ConfigFiles.save()).
+		com.example.tudursvehiclemod.ConfigFiles.save(CONFIG_PATH, GSON, this);
 	}
+
 }

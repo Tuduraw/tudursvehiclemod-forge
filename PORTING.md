@@ -25,13 +25,13 @@ tools/port/      生成ツール一式 (port.py / build_cross.py / rules.json / 
 LOOM_JAVA_HOME=/path/to/jdk21 python3 tools/port/port.py generate --mojmap ../tudursvehiclemod-mojmap
 
 # 2. Forge 版をビルド
-JAVA_HOME=/path/to/jdk17 ./gradlew build          # -> build/libs/tudursvehiclemod-1.1.2-forge-1.20.1.jar
+JAVA_HOME=/path/to/jdk17 ./gradlew build          # -> build/libs/tudursvehiclemod-1.2.0-forge-1.20.1.jar
 JAVA_HOME=/path/to/jdk17 ./gradlew harnessJar     # -> build/libs/tvmtest-forge-0.1.jar (テスト用)
 ```
 
 jar 名は `tudursvehiclemod-<mod_version>-<mod_loader>-<minecraft_version>.jar` です (`gradle.properties` の
-`mod_version`・`mod_loader`・`minecraft_version`)。`mods.toml` のバージョンは `mod_version` (`1.1.2`) のままです。
-Fabric 版 (`tudursvehiclemod-1.1.2-fabric-1.21.11.jar`) と同じ規則です。
+`mod_version`・`mod_loader`・`minecraft_version`)。`mods.toml` のバージョンは `mod_version` (`1.2.0`) のままです。
+Fabric 版 (`tudursvehiclemod-1.2.0-fabric-1.21.11.jar`) と同じ規則です。
 
 `port.py refresh` は Loom を動かさずに、前回の変換結果へ rules と patches だけを掛け直します
 (rules.json を変えたとき用)。作業フォルダは `.port/` (`gradlew clean` では消えません)。
@@ -106,6 +106,23 @@ Forge では `@ModifyArgs` が使えない (生成クラスが読み込めない
   確認: 専用サーバーで滑走路付きの船を出し、甲板の上から落とした防具立ては甲板の高さで止まり、外に落としたものは地面まで落ちる
 - `client/render/VehicleEntityRenderer` (1.1.2 で書き直された頂点の書き出し): 1.20.1 の `PoseStack.Pose` には
   `transformNormal` が無いので法線行列 (`normal()`) で変換し、全属性の `vertex()` には色を 4 つの float で渡します (パッチ)
+
+1.2.0 で増えたもの (Fabric mojmap 版 1.2.0 に追従、2026-12-04):
+
+- `forge/mixin/ScaledExplosionForgeMixin` (`ScaledExplosionMixin` の代わり、生成の対象外): 1.20.1 には `ServerExplosion` が
+  無いので `Explosion.explode()` の最初の `radius` 読み出し (ブロック破壊の強さ) に `DamageScaling.blockScaleOf()` を掛けます。
+  1.20.1 の `ExplosionDamageCalculator` にはエンティティへのダメージ・ノックバックの指定が無いため、`DamageScaling.Calculator` の
+  それらの上書きは削除し (パッチ)、同じ mixin で `Entity.hurt()` の量に爆風の倍率を掛けます (0 ならダメージなし、押し出しはあり)
+- 遠方の機体の表示 (LOD、`LevelRendererFarVehicleMixin`・`GameRendererFarPlaneMixin`) は生成の対象外。Forge 版では
+  遠方の機体は描画されません (Fabric 版でも既定は無効)。サーバー側の同期 (`FarVehicleSync`) とクライアントの代理エンティティは動きます
+- 互換層の追加: `ClientEntityEvents.ENTITY_LOAD` (`EntityJoinLevelEvent`)、`ServerPlayConnectionEvents.DISCONNECT`
+  (`PlayerLoggedOutEvent`)、`ByteBufCodecs.map()`、`CameraRenderState.orientation` (1.20.1 の `Camera.rotation()` を Y 軸で 180° 回したもの)
+- `client/render/VehicleBulletRenderer` (弾の発光・発射位置の補正) は 1.20.1 の `ThrownItemRenderer` の形に書き直し (パッチ)
+- 1.20.1 に無いもの: `RenderTypes` → `RenderType` (rules.json)、`Codec.listOf(3, 3)` → 要素数を確かめる codec、
+  `noBlockCollision` → `getBlockCollisions`、`isLocalInstanceAuthoritative` → `isControlledByLocalInstance`、
+  `ParticleTypes.WHITE_SMOKE` → `SMOKE`、`DamageTypeTags.NO_KNOCKBACK` (無いので常にノックバック)、
+  `Entity.getRandom()` (機体に追加)、弾の `onRemoval` → `onRemovedFromWorld` (パッチ)
+- 確認: コンパイル・ビルド、専用サーバーの起動まで。操縦・射撃・爆発の倍率は未確認
 
 ## 試作で確認したこと (2026-10-31)
 
@@ -244,4 +261,6 @@ JAVA_HOME=/path/to/jdk17 ./gradlew runClient -PtvmtAuto=tudur_sample:sample_subm
 | 操縦の確認 | 車・船・潜水艦・ヘリ・VTOL・UAV・空母甲板を実際に操縦して確認 (自動テストでは移動・発射まで) | 中 |
 | 特殊な武装の確認 | TV 誘導ミサイルの操縦、ロックオン、フレア、CAS・艦載機の編隊 (発射・弾の生成までは確認済み) | 中 |
 | その他の確認 | HUD スクリプトの各要素、音、サーチライトの照明、ドローンの自律飛行、遠隔操縦 | 中 |
+| 遠方の機体の表示 | LOD 描画の mixin を Forge 1.20.1 の描画に合わせて書き直す (現在は表示なし) | 中 |
+| 1.2.0 の確認 | 状態異常・損傷部位・爆発倍率・墜落/胴体着陸・自動操縦の引き継ぎ・照明弾をゲーム内で確認 | 中 |
 | アドオン mod | 1.21.11 Fabric 用 jar は動かないため、必要なものから個別に移植 | アドオンごと |

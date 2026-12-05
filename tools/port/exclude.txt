@@ -6,3 +6,8 @@ com/example/tudursvehiclemod/client/mixin/BipedEntityModelMixin.java
 com/example/tudursvehiclemod/client/mixin/LivingEntityRenderStateMixin.java
 com/example/tudursvehiclemod/client/mixin/LivingEntityRendererMixin.java
 com/example/tudursvehiclemod/client/mixin/RenderLayerFactoryInvoker.java
+# 1.21.11's ServerExplosion (1.20.1: Explosion.explode) -> src/forge/.../forge/mixin/ScaledExplosionForgeMixin
+com/example/tudursvehiclemod/mixin/ScaledExplosionMixin.java
+# Far-vehicle drawing hooks the 1.21.2+ render-state extraction (LevelRenderer.extractVisibleEntities) -> forge/mixin/client/FarVehicleForgeMixin
+com/example/tudursvehiclemod/client/mixin/LevelRendererFarVehicleMixin.java
+com/example/tudursvehiclemod/client/mixin/GameRendererFarPlaneMixin.java

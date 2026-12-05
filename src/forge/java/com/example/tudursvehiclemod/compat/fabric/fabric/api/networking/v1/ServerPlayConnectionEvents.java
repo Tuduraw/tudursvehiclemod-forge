@@ -16,4 +16,12 @@ public final class ServerPlayConnectionEvents {
 	}
 
 	public static final Event<Join> JOIN = new Event<>(l -> (h, s, m) -> l.forEach(x -> x.onPlayReady(h, s, m)));
+
+	@FunctionalInterface
+	public interface Disconnect {
+		void onPlayDisconnect(ServerGamePacketListenerImpl handler, MinecraftServer server);
+	}
+
+	/** Fired from forge.ForgeEvents (PlayerLoggedOutEvent). */
+	public static final Event<Disconnect> DISCONNECT = new Event<>(l -> (h, m) -> l.forEach(x -> x.onPlayDisconnect(h, m)));
 }

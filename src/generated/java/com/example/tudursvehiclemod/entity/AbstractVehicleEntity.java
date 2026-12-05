@@ -45,6 +45,11 @@ import org.joml.Vector3f;
 /** Shared behaviour for every vehicle entity: which VehicleDefinition it uses, seat placement, mounting, and NBT/tracked-data plumbing. */
 public abstract class AbstractVehicleEntity extends Entity implements MeshedEntity, net.minecraft.world.Container,
 		net.minecraft.world.MenuProvider {
+	/** 1.20.1: Entity has no public getRandom() (LivingEntity does). */
+	public net.minecraft.util.RandomSource getRandom() {
+		return this.random;
+	}
+
 
 	private static final EntityDataAccessor<String> VEHICLE_ID =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.STRING);
@@ -115,6 +120,17 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	/** Current internal fuel, out of getMaxFuel(). */
 	private static final EntityDataAccessor<Float> FUEL =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
+	/** Status effects (entity.status.VehicleStatusEffects), as the client needs them: severities and manual-repair flags packed (VehicleStatusEffects.severityFromBits()), the top speed multiplier they cause, those in the timed manual repair under way (a bit per StatusEffectType ordinal, 0: none), how far that repair is (0-1), and the highest throttle an engine failure leaves (1: no limit, 0: the engine has stopped). */
+	private static final EntityDataAccessor<Integer> STATUS_BITS =
+			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.INT);
+	private static final EntityDataAccessor<Float> STATUS_SPEED =
+			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
+	private static final EntityDataAccessor<Integer> STATUS_REPAIR =
+			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.INT);
+	private static final EntityDataAccessor<Float> STATUS_REPAIR_PROGRESS =
+			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
+	private static final EntityDataAccessor<Float> STATUS_ENGINE_THROTTLE =
+			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
 	/** Selected weapon index, synced so AddPartWeaponBay's weapon_bay trigger opens for every nearby player, not just the selector. -1 = none selected. */
 	private static final EntityDataAccessor<Integer> SELECTED_WEAPON_INDEX =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.INT);
@@ -137,7 +153,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	private static final EntityDataAccessor<Boolean> SEARCH_LIGHT_ON =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.BOOLEAN);
 
-	/** One flag covering every NavLightPart in the definition at once, the same "one switch for the whole set" shape SEARCH_LIGHT_ON already uses - a real aircraft's own nav-light switch works the same way (one switch, not one per bulb). Defaults to on, matching how nav/aviation lights are normally left on during ordinary operation and only switched off for the specific situations (combat, parked, etc.) the direct requirement named. */
+	/** One flag covering every NavLightPart in the definition at once, the same "one switch for the whole set" shape SEARCH_LIGHT_ON already uses - a real aircraft's own nav-light switch works the same way (one switch, not one per bulb). Off when a vehicle is spawned (and for one saved before the switch existed) - the pilot switches them on; saved with the vehicle ("NavLightsOn"). */
 	private static final EntityDataAccessor<Boolean> NAV_LIGHTS_ON =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.BOOLEAN);
 
@@ -235,6 +251,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	/** Per-PartAnimation accumulated spin angle (degrees, unbounded. */
 	private final java.util.Map<String, Float> spinningPartsPhase = new java.util.HashMap<>();
 	private final java.util.Map<String, Float> prevSpinningPartsPhase = new java.util.HashMap<>();
+
+	/** Rounds each weapon (by weaponIndex) has fired, for its TracerRatio (asset.WeaponEffects) - not saved: a reloaded vehicle starts again with a tracer. */
+	private final java.util.Map<Integer, Integer> tudursvehiclemod$tracerShotCounts = new java.util.HashMap<>();
 
 	/** Which tick each weaponIndex last had a fire attempt recorded - used by tudursvehiclemod$isWeaponCurrentlyFiring() for AddPartRotWeapon's gatling-style spin. */
 	private final java.util.Map<Integer, Integer> lastFireAttemptTick = new java.util.HashMap<>();
@@ -452,7 +471,11 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		}
 		float current = this.entityData.get(THROTTLE);
 		float previous = current;
-		boolean outOfFuel = this.tudursvehiclemod$isOutOfFuel();
+		// An engine failure stops the engine (like an empty tank) or limits how far the throttle goes, either way (tudursvehiclemod$getEngineThrottleCap()).
+		boolean outOfFuel = this.tudursvehiclemod$isEngineStopped();
+		float engineCap = this.tudursvehiclemod$getEngineThrottleCap();
+		max = Math.min(max, engineCap);
+		min = Math.max(min, -engineCap);
 		boolean wingLocked = this.tudursvehiclemod$isWingLockedFolded();
 		// A destroyed vehicle's own throttle behaves exactly like being out of fuel - locked at 0%, never raisable again, regardless of actual fuel level.
 		boolean destroyed = this.tudursvehiclemod$isDestroyed();
@@ -465,6 +488,10 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			current = Math.min(max, current + step);
 		} else if (throttleInput < 0) {
 			current = Math.max(min, current - step);
+		}
+		if (engineCap < 1f) {
+			// Already beyond what the damaged engine gives: down to it at once.
+			current = Mth.clamp(current, Math.min(min, 0f), Math.max(max, 0f));
 		}
 		// The hold should only ever trigger for a
 		// GENUINE sign reversal - i.e. the ramped value actually reaching
@@ -503,6 +530,24 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 
 	public void setSyncedSidewaysInput(float value) {
 		this.syncedSidewaysInput = value;
+		if (this.level().isClientSide()) {
+			// The controlling client sets this every tick (VehicleModClient) - see tudursvehiclemod$getVisualSidewaysInput().
+			this.localSidewaysInputTick = this.tickCount;
+		} else {
+			this.entityData.set(SIDEWAYS_INPUT, value);
+		}
+	}
+
+	/** The client tick its own setSyncedSidewaysInput() was last called on - only the controlling client calls it every tick. */
+	private int localSidewaysInputTick = -100;
+
+	/** The left/right input as everyone should SEE it - for the parts it moves (wheel steering, steering_wheel_parts - which a pack may also use for ailerons or a control stick) and the HUD's stick_x. getSyncedSidewaysInput() is only right on the server and on the client controlling the vehicle (a plain field each sets itself); every other client reads the server's value, synced (SIDEWAYS_INPUT). The physics keep using getSyncedSidewaysInput(). */
+	public float tudursvehiclemod$getVisualSidewaysInput() {
+		if (this.level().isClientSide() && this.tickCount - this.localSidewaysInputTick > 2
+				&& this.externalMotionController == null && !this.entityData.get(GROUND_ROUTE_ACTIVE)) {
+			return this.entityData.get(SIDEWAYS_INPUT);
+		}
+		return this.getSyncedSidewaysInput();
 	}
 
 	/** See ThrottleInputPayload's own doc for why this exists instead of just reading PlayerEntity#forwardSpeed directly. A ground-route-following vehicle previously moved smoothly only for a riding-but-not-driving passenger's own client - see tudursvehiclemod$applyGroundWaypointAutopilotInputs()'s own doc for the full mechanism: while this vehicle's own GROUND_ROUTE_ACTIVE flag (synced) is true, returns the synced GROUND_AUTOPILOT_THROTTLE_INPUT instead of this plain field - every client now reads the SAME, correct, autopilot-driven value this way, rather than each client's own copy of this plain field (which, for an autopilot-driven vehicle, no packet from any actual controlling player ever populates at all). Falls back to this plain field otherwise, unchanged - an actual player-piloted vehicle's own input responsiveness is completely unaffected, since GROUND_ROUTE_ACTIVE is never true for one. */
@@ -574,7 +619,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	/** Bypasses the ramping in updateThrottle() and sets the tracked throttle value (used for the HUD) directly. */
 	protected void setThrottleDirect(float value) {
 		this.entityData.set(THROTTLE,
-				(this.tudursvehiclemod$isOutOfFuel() || this.tudursvehiclemod$isWingLockedFolded()) ? 0f : value);
+				(this.tudursvehiclemod$isEngineStopped() || this.tudursvehiclemod$isWingLockedFolded()) ? 0f : value);
 	}
 
 	/** A throttle-like value that ramps toward +1/-1 while the corresponding input is held, but automatically eases back toward 0 the instant NEITHER input is held. */
@@ -621,8 +666,8 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		if (turningInput == 0.0) {
 			return false;
 		}
-		// ALL vehicles should be completely unable to turn while out of fuel, regardless of pivot_turn_throttle's own configuration (including its own default of 0, which would otherwise mean "free to pivot-turn at any speed" even with a dead engine).
-		if (this.tudursvehiclemod$isOutOfFuel()) {
+		// ALL vehicles should be completely unable to turn while out of fuel (or with the engine stopped by an engine failure), regardless of pivot_turn_throttle's own configuration (including its own default of 0, which would otherwise mean "free to pivot-turn at any speed" even with a dead engine).
+		if (this.tudursvehiclemod$isEngineStopped()) {
 			return true;
 		}
 		if (def.pivotTurnThrottle() <= 0f) {
@@ -639,7 +684,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			return throttleOutput;
 		}
 		// setThrottleDirect() below already zeroes the tracked/displayed throttle while out of fuel, but this method's own RETURN value (what the caller actually uses to drive movement) wasn't gated the same way - letting a fuel-empty vehicle creep slightly while turning left/right despite the HUD correctly showing 0 throttle the whole time.
-		if (this.tudursvehiclemod$isOutOfFuel() || this.tudursvehiclemod$isDestroyed()) {
+		if (this.tudursvehiclemod$isEngineStopped() || this.tudursvehiclemod$isDestroyed()) {
 			return throttleOutput;
 		}
 		double currentSpeedAbs = Math.abs(this.cruiseSpeed);
@@ -650,7 +695,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		float rawInputSign = Math.signum((float) this.getSyncedThrottleInput());
 		float direction = rawInputSign != 0f ? rawInputSign : (this.cruiseSpeed < 0f ? -1f : 1f);
 		// Caps at def.reverseThrottle() (which may be less in magnitude than -1.0) rather than always ramping toward full -1.0 reverse - otherwise a vehicle whose reverseThrottle cap can never actually reach pivotTurnThreshold would keep ramping throttle past its own configured reverse limit indefinitely.
-		float requiredThrottle = direction > 0 ? 1.0f : def.reverseThrottle();
+		// No further than an engine failure lets the throttle go.
+		float engineCap = this.tudursvehiclemod$getEngineThrottleCap();
+		float requiredThrottle = direction > 0 ? engineCap : Math.max(def.reverseThrottle(), -engineCap);
 		float currentPersisted = this.getThrottle();
 		float rampedTowardRequired = requiredThrottle > currentPersisted
 				? Math.min(requiredThrottle, currentPersisted + throttleStep)
@@ -881,7 +928,12 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		if (config.variableSweepWing() && this.tudursvehiclemod$isWingFolded()) {
 			wingAdjustedMaxSpeed = config.sweepWingSpeed() > 0f ? config.sweepWingSpeed() : defaultMaxSpeed;
 		}
-		return wingAdjustedMaxSpeed * this.tudursvehiclemod$getAmmoPartSpeedMultiplier();
+		return wingAdjustedMaxSpeed * this.tudursvehiclemod$getAmmoPartSpeedMultiplier() * VehicleSpeedScaling.multiplier(this);
+	}
+
+	/** def.maxSpeed() times the server's vehicle speed multiplier (VehicleSpeedScaling) - the top speed every speed calculation of this vehicle works from. tudursvehiclemod$getEffectiveMaxSpeed() adds the swing wing and ammo part adjustments on top. */
+	public float tudursvehiclemod$getScaledMaxSpeed() {
+		return VehicleSpeedScaling.scale(this, this.getDefinition().maxSpeed());
 	}
 
 	/** Effective turn/maneuverability rate (this vehicle's own def.turnSpeed(), the base value every subclass' own turn/roll/pitch rate is ultimately derived from) accounting for every currently-visible AmmoPart's own display_penalty maneuverability component. */
@@ -963,6 +1015,45 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		this.roll += (target - this.roll) * smoothing;
 	}
 
+	/** This vehicle's roll settings - "roll_rate", "max_roll", "roll_response" (asset.RollSettings), each unset unless its file sets it; a vehicle type falls back to its own value for each. */
+	public com.example.tudursvehiclemod.asset.RollSettings.Values tudursvehiclemod$getRollSettings() {
+		return com.example.tudursvehiclemod.asset.RollSettings.of(this.getVehicleDefinitionId());
+	}
+
+	/** The bank limit of a vehicle that can roll right round (an aircraft, a helicopter in manual mode): its "max_roll", or infinity (none). */
+	protected float tudursvehiclemod$getMaxBank() {
+		return this.tudursvehiclemod$getRollSettings().maxOr(Float.POSITIVE_INFINITY);
+	}
+
+	/** dRoll - one tick's roll (degrees, applied as rotateZ(-dRoll) in the orientation's own frame) - cut short where it would carry the bank past maxBank, stopping at it. Back towards level always goes through, and a bank already past the limit (rolled there by something else) isn't pushed back, only not rolled further. For AircraftEntity and HelicopterEntity's manual mode. */
+	protected static float tudursvehiclemod$limitBankStep(Quaternionf orientation, float dRoll, float maxBank) {
+		if (dRoll == 0f || Float.isInfinite(maxBank)) {
+			return dRoll;
+		}
+		float before = tudursvehiclemod$rollOf(orientation);
+		float rolled = tudursvehiclemod$rollOf(new Quaternionf(orientation).rotateZ((float) Math.toRadians(-dRoll)));
+		float change = Mth.wrapDegrees(rolled - before);
+		if (Math.abs(rolled) <= maxBank || Math.abs(rolled) <= Math.abs(before) || Math.abs(change) < 1.0e-4f) {
+			return dRoll;
+		}
+		// The part of dRoll that brings it just to the limit (none if it's already there or past it).
+		return dRoll * Mth.clamp((Math.signum(rolled) * maxBank - before) / change, 0f, 1f);
+	}
+
+	/** Where levelling out after a roll settles: the multiple of 90 nearest roll, but not past maxBank - level, for a limit under 90. */
+	protected static float tudursvehiclemod$levelRollTarget(float roll, float maxBank) {
+		float target = Math.round(roll / 90f) * 90f;
+		while (Math.abs(target) > maxBank) {
+			target -= Math.signum(target) * 90f;
+		}
+		return target;
+	}
+
+	/** The roll (degrees) of an orientation built as Ry(-yaw) * Rx(pitch) * Rz(roll). */
+	private static float tudursvehiclemod$rollOf(Quaternionf q) {
+		return (float) Math.toDegrees(Math.atan2(2f * (q.x * q.y + q.z * q.w), 1f - 2f * (q.x * q.x + q.z * q.z)));
+	}
+
 	/** Full 360-degree roll for aircraft: holding A/D keeps rotating at a constant rate (a proper barrel roll) instead of springing to a capped bank angle; releasing.. */
 	protected void updateContinuousRoll(Player pilot, float degreesPerTick, float autoLevelSmoothing) {
 		this.prevRoll = this.roll;
@@ -997,6 +1088,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		builder.define(GROUND_ROUTE_ACTIVE, false);
 		builder.define(GROUND_AUTOPILOT_THROTTLE_INPUT, 0f);
 		builder.define(GROUND_AUTOPILOT_STEER_INPUT, 0f);
+		builder.define(SIDEWAYS_INPUT, 0f);
 		builder.define(MANUAL_MODE, false);
 		builder.define(FIRING_WEAPON_BITMASK, 0);
 		builder.define(ACTUAL_FIRE_BITMASK, 0);
@@ -1010,7 +1102,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		builder.define(HEALTH, -1.0f);
 		builder.define(DESTROYED, false);
 		builder.define(SEARCH_LIGHT_ON, false);
-		builder.define(NAV_LIGHTS_ON, true);
+		builder.define(NAV_LIGHTS_ON, false);
 		builder.define(SEARCH_LIGHT_LAST_YAW, Float.NaN);
 		builder.define(SEARCH_LIGHT_LAST_PITCH, Float.NaN);
 		builder.define(SINK_PATTERN, 0);
@@ -1018,6 +1110,11 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		builder.define(SINK_TARGET_ROLL, 0f);
 		builder.define(SINK_TICKS, 0);
 		builder.define(FUEL, -1.0f);
+		builder.define(STATUS_BITS, 0);
+		builder.define(STATUS_SPEED, 1.0f);
+		builder.define(STATUS_REPAIR, 0);
+		builder.define(STATUS_REPAIR_PROGRESS, 0f);
+		builder.define(STATUS_ENGINE_THROTTLE, 1f);
 		builder.define(SELECTED_WEAPON_INDEX, -1);
 		builder.define(CARRIER_LOCK_MODE_ACTIVE, false);
 		builder.define(HIGHLIGHT_ACTIVE, false);
@@ -1306,6 +1403,135 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 
 	/** Server-only destroyed-ticks counter for tick()'s own despawn timer - not saved to NBT (a fresh timer after a restart is fine). */
 	private int ticksSinceDestroyed;
+
+	/** This vehicle's status effects (fire, flooding, engine failure, fuel leak - entity.status.VehicleStatusEffects). Their state lives on the server; the client reads the synced copy (tudursvehiclemod$getStatusBits() and the rest). */
+	private com.example.tudursvehiclemod.entity.status.VehicleStatusEffects statusEffects;
+
+	public com.example.tudursvehiclemod.entity.status.VehicleStatusEffects tudursvehiclemod$getStatusEffects() {
+		if (this.statusEffects == null) {
+			this.statusEffects = new com.example.tudursvehiclemod.entity.status.VehicleStatusEffects(this);
+		}
+		return this.statusEffects;
+	}
+
+	/** VehicleStatusEffects' synced copy (see STATUS_BITS). */
+	public void tudursvehiclemod$setStatusSync(int bits, float speedMultiplier, int repairingBits, float repairProgress, float engineThrottleCap) {
+		this.entityData.set(STATUS_BITS, bits);
+		this.entityData.set(STATUS_SPEED, speedMultiplier);
+		this.entityData.set(STATUS_REPAIR, repairingBits);
+		this.entityData.set(STATUS_REPAIR_PROGRESS, repairProgress);
+		this.entityData.set(STATUS_ENGINE_THROTTLE, engineThrottleCap);
+	}
+
+	/** Severities and manual-repair flags (VehicleStatusEffects.severityFromBits() / needsManualRepairFromBits()). Either side. */
+	public int tudursvehiclemod$getStatusBits() {
+		return this.entityData.get(STATUS_BITS);
+	}
+
+	/** The severity (0 none, 1-3) of a status effect. Either side. */
+	public int tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType type) {
+		return com.example.tudursvehiclemod.entity.status.VehicleStatusEffects.severityFromBits(this.entityData.get(STATUS_BITS), type);
+	}
+
+	/** Top speed multiplier from status effects (1: none). Either side - entity.VehicleSpeedScaling.multiplier() applies it. An engine failure limits the throttle instead (tudursvehiclemod$getEngineThrottleCap()) - except for a vehicle flying itself (an autopilot, an addon's own flight, nobody aboard), which drives its speed directly rather than through the throttle: there it lowers the top speed by the same fraction. */
+	public float tudursvehiclemod$getStatusSpeedMultiplier() {
+		float multiplier = this.entityData.get(STATUS_SPEED);
+		multiplier = Float.isFinite(multiplier) && multiplier > 0f ? Math.min(1f, multiplier) : 1f;
+		float engineCap = this.tudursvehiclemod$getEngineThrottleCap();
+		if (engineCap < 1f && !this.tudursvehiclemod$isThrottleDriven()) {
+			multiplier *= Math.max(com.example.tudursvehiclemod.entity.VehicleSpeedScaling.MIN, engineCap);
+		}
+		return multiplier;
+	}
+
+	/** The highest throttle an engine failure leaves (StatusEffectValues.engineMaxThrottle, by its severity): 1 without one, 0 once the engine has stopped (tudursvehiclemod$isEngineStopped()). A fraction of full power - a helicopter's or VTOL's lift included, where 0.5 holds a hover (HelicopterEntity, VtolEntity). Either side, from the synced copy. */
+	public float tudursvehiclemod$getEngineThrottleCap() {
+		float cap = this.entityData.get(STATUS_ENGINE_THROTTLE);
+		return Float.isFinite(cap) ? Mth.clamp(cap, 0f, 1f) : 1f;
+	}
+
+	/** True when the engine gives no power at all: out of fuel, or stopped by an engine failure (tudursvehiclemod$getEngineThrottleCap() 0). Everything that stops moving for an empty tank stops for this too. */
+	public boolean tudursvehiclemod$isEngineStopped() {
+		return this.tudursvehiclemod$isOutOfFuel() || this.tudursvehiclemod$getEngineThrottleCap() <= 0f;
+	}
+
+	/** Whether the vehicle's speed comes from its throttle (a player at the controls, or a ground route steering through the same inputs), so an engine failure limits that throttle (tudursvehiclemod$getEngineThrottleCap()) - otherwise it lowers the top speed instead (tudursvehiclemod$getStatusSpeedMultiplier()). */
+	protected boolean tudursvehiclemod$isThrottleDriven() {
+		return this.externalMotionController == null
+				&& (this.getControllingPassenger() instanceof Player || this.tudursvehiclemod$isFollowingGroundRoute());
+	}
+
+	/** max limited to the engine failure's cap (tudursvehiclemod$getEngineThrottleCap()), for a throttle running 0 to max. */
+	protected float tudursvehiclemod$capForwardThrottle(float max) {
+		return Math.min(max, this.tudursvehiclemod$getEngineThrottleCap());
+	}
+
+	/** The status effects in the timed manual repair under way, a bit per StatusEffectType ordinal (0: none - VehicleStatusEffects.isRepairingFromBits()). Either side. */
+	public int tudursvehiclemod$getStatusRepairingBits() {
+		return this.entityData.get(STATUS_REPAIR);
+	}
+
+	/** How far the timed manual repair under way is (0-1, to its longest one). Either side. */
+	public float tudursvehiclemod$getStatusRepairProgress() {
+		return this.entityData.get(STATUS_REPAIR_PROGRESS);
+	}
+
+	/** Health lost to a status effect (fire, flooding): no armor or multiplier on it, and it can destroy the vehicle. Server side. */
+	public void tudursvehiclemod$applyStatusDamage(ServerLevel world, float amount) {
+		if (amount <= 0f || this.isRemoved() || this.tudursvehiclemod$isDestroyed()) {
+			return;
+		}
+		float newHealth = this.getHealth() - amount;
+		this.entityData.set(HEALTH, Math.max(0f, newHealth));
+		if (newHealth <= 0f) {
+			this.tudursvehiclemod$onDestroyed(world);
+			this.tudursvehiclemod$onDestroyedBy(world, -newHealth);
+		}
+	}
+
+	/** Client side: what the vehicle's status effects look like - flames and smoke for a fire (more, the more severe), smoke from a failing engine, bubbles from flooding, dripping fuel from a leak. At random points of its box, a few a tick. */
+	private void tudursvehiclemod$spawnStatusParticles() {
+		net.minecraft.world.phys.AABB box = this.getBoundingBox();
+		net.minecraft.util.RandomSource random = this.random;
+		int fire = this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.FIRE);
+		for (int i = 0; i < fire; i++) {
+			double x = Mth.lerp(random.nextDouble(), box.minX, box.maxX);
+			double y = Mth.lerp(random.nextDouble() * 0.6 + 0.3, box.minY, box.maxY);
+			double z = Mth.lerp(random.nextDouble(), box.minZ, box.maxZ);
+			this.level().addParticle(net.minecraft.core.particles.ParticleTypes.FLAME, x, y, z, 0, 0.03, 0);
+			if (random.nextInt(3) < fire) {
+				this.level().addParticle(net.minecraft.core.particles.ParticleTypes.LARGE_SMOKE, x, y + 0.3, z, 0, 0.06, 0);
+			}
+		}
+		int engine = this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.ENGINE_FAILURE);
+		if (engine > 0 && random.nextInt(4) < engine) {
+			double x = Mth.lerp(random.nextDouble(), box.minX, box.maxX);
+			double z = Mth.lerp(random.nextDouble(), box.minZ, box.maxZ);
+			this.level().addParticle(engine >= 3 ? net.minecraft.core.particles.ParticleTypes.LARGE_SMOKE : net.minecraft.core.particles.ParticleTypes.SMOKE,
+					x, box.maxY - 0.2, z, 0, 0.05, 0);
+		}
+		int flooding = this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.FLOODING);
+		if (flooding > 0 && random.nextInt(3) < flooding) {
+			double x = Mth.lerp(random.nextDouble(), box.minX, box.maxX);
+			double z = Mth.lerp(random.nextDouble(), box.minZ, box.maxZ);
+			this.level().addParticle(net.minecraft.core.particles.ParticleTypes.BUBBLE_POP, x, box.minY + 0.5, z, 0, 0.02, 0);
+			this.level().addParticle(net.minecraft.core.particles.ParticleTypes.SPLASH, x, box.minY + 0.6, z, 0, 0.05, 0);
+		}
+		int leak = this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.FUEL_LEAK);
+		if (leak > 0 && random.nextInt(4) < leak) {
+			double x = Mth.lerp(random.nextDouble(), box.minX, box.maxX);
+			double z = Mth.lerp(random.nextDouble(), box.minZ, box.maxZ);
+			this.level().addParticle(net.minecraft.core.particles.ParticleTypes.FALLING_HONEY, x, box.minY + 0.2, z, 0, 0, 0);
+		}
+	}
+
+	/** Fuel lost to a leak (down to 0). */
+	public void tudursvehiclemod$drainFuel(float amount) {
+		if (amount <= 0f) {
+			return;
+		}
+		this.entityData.set(FUEL, Math.max(0f, this.getFuel() - amount));
+	}
 
 	/** Current internal fuel, out of getMaxFuel(). */
 	public float getFuel() {
@@ -1637,6 +1863,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	private static final EntityDataAccessor<Float> GROUND_AUTOPILOT_THROTTLE_INPUT =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
 	private static final EntityDataAccessor<Float> GROUND_AUTOPILOT_STEER_INPUT =
+			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
+	/** The server's left/right input (setSyncedSidewaysInput()), for the clients not controlling the vehicle - see tudursvehiclemod$getVisualSidewaysInput(). */
+	private static final EntityDataAccessor<Float> SIDEWAYS_INPUT =
 			SynchedEntityData.defineId(AbstractVehicleEntity.class, EntityDataSerializers.FLOAT);
 
 
@@ -2115,6 +2344,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		this.tudursvehiclemod$tryExitRemoteControl();
 		CARRIER_ACTIVE_MOTHERSHIPS.remove(this);
 		RunwayDeckCollision.forget(this);
+		FarVehicleSync.forget(this);
 		this.wakeBowHistory.clear();
 		this.wakeSternHistory.clear();
 		this.wakeSideHistory.clear();
@@ -2149,6 +2379,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	@Override
 	public void tick() {
 		super.tick();
+		if (this.level().isClientSide() && this.entityData.get(STATUS_BITS) != 0) {
+			this.tudursvehiclemod$spawnStatusParticles();
+		}
 
 		if (!this.level().isClientSide() && this.tickCount <= 5) {
 			// Per a recurrence report (a single sync at age<=1 apparently wasn't sufficient - likely too early, syncing stale/still-empty ammo data before whatever actually establishes the Carrier weapon's own real initial magazine value had a chance to run): repeats this sync over this vehicle's own first several ticks instead of just once, robust regardless of exactly when that real initialization happens to occur relative to first tick.
@@ -2163,6 +2396,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			this.tudursvehiclemod$updateSupplyToNearbyVehicles();
 			this.tudursvehiclemod$updatePassengerRegeneration();
 			this.tudursvehiclemod$updateMobDropSequence();
+			if (this.level() instanceof ServerLevel statusLevel) {
+				this.tudursvehiclemod$getStatusEffects().tickServer(statusLevel);
+			}
 			// Keeps SEARCH_LIGHT_LAST_YAW/PITCH current every tick an occupant is actually present, so tudursvehiclemod$getSearchLightWorldAim()'s own no-occupant fallback has a real last-aimed direction to return instead of collapsing to level/forward. Gated on searchLightParts().isEmpty() so a vehicle with no search lights at all pays nothing for this; NOT further gated on isSearchLightOn(), because the light can be switched on again after remounting and should resume from wherever it was actually last aimed, not from whatever it happened to read while off.
 			if (!this.getDefinition().searchLightParts().isEmpty()) {
 				Entity searchLightOccupant = this.tudursvehiclemod$resolveWeaponTrackingOccupant(0, true);
@@ -2240,6 +2476,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		if (!getDefinition().runways().isEmpty()) {
 			RunwayDeckCollision.markTicking(this);
 		}
+		if (!this.level().isClientSide()) {
+			FarVehicleSync.markTicking(this);
+		}
 		if (this.level() instanceof ServerLevel contactWorld) {
 			VehicleContacts.tudursvehiclemod$markTicking(this, contactWorld);
 		}
@@ -2266,15 +2505,29 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		if (motionController == null || !motionController.tudursvehiclemod$tickMotion(this)) {
 			updateVehicleMovement(getDefinition());
 		}
-		// Before anything reads the runway positions this tick (the deck carry, RunwayDeckCollision).
+		// Before anything reads the runway positions this tick (the deck carry, RunwayDeckCollision). A vehicle just appeared on a client (see below) takes its hatches' state at once.
+		this.snapPartsThisTick = this.level().isClientSide() && !this.clientPartsSettled;
 		updateRunwayHatchProgress();
+		this.snapPartsThisTick = false;
 		if (!this.level().isClientSide()) {
 			tudursvehiclemod$handleWeightTypeMobCollision(getDefinition());
 			tudursvehiclemod$handleWeightTypeBlockBreaking(getDefinition());
 		}
+		// On a client, a vehicle that has just appeared (come into entity range, its chunk loaded, joined) takes its parts' current state at once instead of moving them there from their resting positions (tudursvehiclemod$settleClientParts()).
+		boolean settleParts = this.level().isClientSide() && !this.clientPartsSettled;
+		if (settleParts) {
+			this.clientPartsSettled = true;
+			this.snapPartsThisTick = !this.tudursvehiclemod$adoptPendingFarParts();
+		}
 		updateLandingGear();
 		updateToggleParts();
 		updateSpinningParts();
+		if (settleParts) {
+			this.snapPartsThisTick = false;
+			this.prevLandingGearProgress = this.landingGearProgress;
+			this.prevTogglePartProgress.putAll(this.togglePartProgress);
+			this.prevRunwayHatchProgress.putAll(this.runwayHatchProgress);
+		}
 		tudursvehiclemod$updateWeaponPartSpin(getDefinition());
 		tudursvehiclemod$updateWeaponPartRecoil();
 		tudursvehiclemod$updateWeaponPartAimSpeed(getDefinition());
@@ -2370,13 +2623,16 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		}
 		boolean grounded = this.onGround() || this.isInWater();
 		if (grounded && !this.wasGroundedForGear) {
-			// Just landed - auto-deploy, same as MC Heli's own automatic behavior.
-			this.entityData.set(GEAR_DEPLOYED, true);
+			// Just landed: the landing's consequences first (AircraftEntity: a belly landing with the gear up), then the gear lowers itself - MC Heli's own automatic behavior - when the server config's autoDeployLandingGear asks for it, or always for a vehicle no player flies (an autopilot remembers its gear). Server side; the gear state is synced.
 			this.tudursvehiclemod$onJustLanded();
+			if (!this.level().isClientSide() && (com.example.tudursvehiclemod.VehicleModServerConfig.get().autoDeployLandingGear
+					|| !(this.getControllingPassenger() instanceof Player))) {
+				this.entityData.set(GEAR_DEPLOYED, true);
+			}
 		}
 		this.wasGroundedForGear = grounded;
 		float target = this.entityData.get(GEAR_DEPLOYED) ? 0f : 1f;
-		float step = LANDING_GEAR_SPEED / 90f; // LANDING_GEAR_SPEED is degrees-equivalent; progress is 0..1
+		float step = this.snapPartsThisTick ? 1f : LANDING_GEAR_SPEED / 90f; // LANDING_GEAR_SPEED is degrees-equivalent; progress is 0..1
 		if (this.landingGearProgress < target) {
 			this.landingGearProgress = Math.min(target, this.landingGearProgress + step);
 		} else if (this.landingGearProgress > target) {
@@ -2384,13 +2640,30 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		}
 	}
 
-	/** Manually flips the gear's own target (deployed &lt;-&gt; retracted), independent of the automatic behavior. */
+	/** Manually flips the gear's own target (deployed &lt;-&gt; retracted), independent of the automatic behavior. Not while belly-landed (StatusEffectType.BELLY_LANDING): the gear stays up until the repair lowers it. */
 	public void toggleLandingGear() {
+		if (this.tudursvehiclemod$getStatusSeverity(com.example.tudursvehiclemod.entity.status.StatusEffectType.BELLY_LANDING) > 0) {
+			return;
+		}
 		this.entityData.set(GEAR_DEPLOYED, !this.entityData.get(GEAR_DEPLOYED));
 	}
 
 	/** Called exactly once at the moment this vehicle touches down (see updateLandingGear()'s own doc for the exact "just landed" transition this fires on) - empty by default. Overridden by AircraftEntity for its own roll-angle-based landing attitude damage/destruction rules. */
 	protected void tudursvehiclemod$onJustLanded() {
+	}
+
+	/** Whether this vehicle's model has a landing gear part (a toggle part with the landing_gear or landing_gear_reversed trigger) - one without has fixed gear, or none, as far as landing goes. */
+	public boolean tudursvehiclemod$hasLandingGearPart() {
+		VehicleDefinition def = this.getDefinition();
+		if (def == null) {
+			return false;
+		}
+		for (com.example.tudursvehiclemod.asset.TogglePart part : def.toggleParts()) {
+			if ("landing_gear".equals(part.trigger()) || "landing_gear_reversed".equals(part.trigger())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Raw target state (not the eased animation progress. */
@@ -2511,7 +2784,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			} else {
 				speedMultiplier = 1.0f;
 			}
-			float maxStep = "slide".equals(part.mode())
+			float maxStep = this.snapPartsThisTick ? 1f : "slide".equals(part.mode())
 					? part.speed() * speedMultiplier / 20f // speed is blocks/sec-ish; step per tick
 					: part.speed() * speedMultiplier / 90f; // speed is degrees/tick-equivalent; progress is 0..1 over max_angle
 			float current = previous;
@@ -2533,7 +2806,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			this.prevRunwayHatchProgress.put(runwayIndex, previous);
 			float target = this.isHatchOpen() ? 1f : 0f;
 			// This project's own hatch-type TogglePart convention (the "$hatch" name prefix - see updateToggleParts()'s own speedMultiplier doc) moves at DOUBLE its own configured speed value - applied here unconditionally too (rather than reading any specific TogglePart's own name, which RunwayDefinition's own hatch fields are deliberately decoupled from - see that record's own doc) per direct confirmation this is only ever combined with hatch-type parts in practice, never canopy-type. Without this, entering the same numeric speed value on both produced a visibly slower runway than its own matching hatch.
-			float maxStep = (float) runway.hatchMoveSpeed() * 2f / 20f;
+			float maxStep = this.snapPartsThisTick ? 1f : (float) runway.hatchMoveSpeed() * 2f / 20f;
 			float current = previous;
 			if (current < target) {
 				current = Math.min(target, current + maxStep);
@@ -2559,6 +2832,172 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		return part.weaponName().map(name -> name.equals(weapons.get(selectedIndex).weaponName())).orElse(false);
 	}
 
+	/** The moving parts' state, for a far vehicle's stand-in on a client (FarVehiclePose, FarVehicleSync). Server side. */
+	public FarVehiclePose tudursvehiclemod$captureFarPose() {
+		VehicleDefinition def = this.getDefinition();
+		if (def == null) {
+			return FarVehiclePose.EMPTY;
+		}
+		java.util.List<TogglePart> toggles = def.toggleParts();
+		byte[] toggle = new byte[toggles.size()];
+		for (int i = 0; i < toggle.length; i++) {
+			float progress = Mth.clamp(this.togglePartProgress.getOrDefault(toggles.get(i).part(), 0f), 0f, 1f);
+			toggle[i] = (byte) Math.round(progress * 255f);
+		}
+		java.util.List<com.example.tudursvehiclemod.asset.WeaponPart> parts = def.weaponParts();
+		short[] angles = new short[parts.size() * 4];
+		for (int i = 0; i < parts.size(); i++) {
+			String name = parts.get(i).part();
+			angles[i * 4] = FarVehiclePose.encodeAngle(this.weaponPartCurrentYaw.get(name));
+			angles[i * 4 + 1] = FarVehiclePose.encodeAngle(this.weaponPartCurrentPitch.get(name));
+			angles[i * 4 + 2] = FarVehiclePose.encodeAngle(this.weaponPartParentCurrentYaw.get(name));
+			angles[i * 4 + 3] = FarVehiclePose.encodeAngle(this.weaponPartParentCurrentPitch.get(name));
+		}
+		float spin = this.tudursvehiclemod$isDestroyed() || def.spinningParts().isEmpty() ? 0f : this.getSpinningPartSpeedMultiplier();
+		float engine = this.tudursvehiclemod$getEngineSoundThrottle();
+		return new FarVehiclePose(this.tudursvehiclemod$isDestroyed(), Float.isFinite(spin) ? spin : 0f, Float.isFinite(engine) ? engine : 0f, toggle, angles);
+	}
+
+	/** How hard this vehicle's engine is working (0-1), for its engine sound's loudness and pitch (client.sound.VehicleEngineSoundManager): its throttle, or what stands in for it while an autopilot or a Drone Center flies it, or a rotor's spin. Works on either side; a far vehicle's stand-in on a client has the server's value (FarVehiclePose). */
+	public float tudursvehiclemod$getEngineSoundThrottle() {
+		if (this.farPoseTarget != null) {
+			return Mth.clamp(this.farPoseTarget.engine(), 0f, 1f);
+		}
+		boolean rotorAlwaysSpinning = this instanceof HelicopterEntity
+				|| (this instanceof VtolEntity vtol && vtol.isHelicopterMode());
+		if (this.tudursvehiclemod$isUsingRampedAutopilotThrottle()) {
+			return Mth.clamp(this.tudursvehiclemod$getCasWaypointSpeedFraction(), 0f, 1f);
+		}
+		if (this.tudursvehiclemod$isDroneActive()) {
+			return Mth.clamp(this.tudursvehiclemod$getDroneSpeedFraction(), 0f, 1f);
+		}
+		if (rotorAlwaysSpinning) {
+			float rotorFraction = Mth.clamp(this.tudursvehiclemod$getSpinningPartSpeedMultiplier(), 0f, 1f);
+			if (this.getControllingPassenger() instanceof net.minecraft.world.entity.player.Player) {
+				// Helicopter's own getThrottle() is -1.1 (0=hover), so (x+1)/2 maps it into the 0.1 fraction this calculation wants. VtolEntity's own hover-mode getThrottle() is ALREADY 0.1 (0.5=hover) - using it directly, with no transform at all, is what's actually correct for that convention.
+				float throttleFraction = this instanceof HelicopterEntity
+						? (Mth.clamp(this.getThrottle(), -1f, 1f) + 1f) / 2f
+						: Mth.clamp(this.getThrottle(), 0f, 1f);
+				// Averaged with the value driving the visible rotor spin, so the sound always matches the rotor.
+				return (throttleFraction + rotorFraction) / 2f;
+			}
+			// Unmanned: the rotor's spin alone, which reaches exactly 0 once landed and stopped (getThrottle() keeps its last flown value, which (x+1)/2 would read as half power forever).
+			return rotorFraction;
+		}
+		return Mth.clamp(Math.abs(this.getThrottle()), 0f, 1f);
+	}
+
+	/** Client side: whether this vehicle has had its first tick, in which its parts take their current state at once (see tick()). Their progress isn't synced - each side works it out from the synced targets (gear down, hatch open...) - so without this, a vehicle coming into entity range would be seen moving its gear, hatches and the like from their resting positions to where they already are. */
+	private boolean clientPartsSettled;
+	/** True while the part updates run in that first tick: each part goes straight to its target. */
+	private boolean snapPartsThisTick;
+	/** Client side: the far vehicle stand-in (client.farvehicle.FarVehicleProxies) this vehicle was drawn as until it came into entity range - its parts are taken from it in this vehicle's first tick (tudursvehiclemod$adoptPendingFarParts()), so they carry on from where they were drawn. */
+	private AbstractVehicleEntity pendingFarPartsSource;
+
+	/** Client side, for a vehicle that has just come into entity range: the stand-in it was drawn as (FarVehicleProxies). Called when it is added to the client's world - before its data has arrived, so the stand-in is only checked against it in its first tick. */
+	public void tudursvehiclemod$setPendingFarPartsSource(AbstractVehicleEntity standIn) {
+		if (!this.clientPartsSettled) {
+			this.pendingFarPartsSource = standIn;
+		}
+	}
+
+	/** In this vehicle's first client tick: takes its parts' state from the stand-in it was drawn as, if it was one of the same vehicle type (landing gear, toggle parts, turret aim, spinning parts). Returns whether it did. */
+	private boolean tudursvehiclemod$adoptPendingFarParts() {
+		AbstractVehicleEntity source = this.pendingFarPartsSource;
+		this.pendingFarPartsSource = null;
+		if (source == null || source.getVehicleDefinitionId() == null || !source.getVehicleDefinitionId().equals(this.getVehicleDefinitionId())) {
+			return false;
+		}
+		this.togglePartProgress.putAll(source.togglePartProgress);
+		this.weaponPartCurrentYaw.clear();
+		this.weaponPartCurrentYaw.putAll(source.weaponPartCurrentYaw);
+		this.weaponPartCurrentPitch.clear();
+		this.weaponPartCurrentPitch.putAll(source.weaponPartCurrentPitch);
+		this.weaponPartParentCurrentYaw.clear();
+		this.weaponPartParentCurrentYaw.putAll(source.weaponPartParentCurrentYaw);
+		this.weaponPartParentCurrentPitch.clear();
+		this.weaponPartParentCurrentPitch.putAll(source.weaponPartParentCurrentPitch);
+		this.spinningPartsPhase.putAll(source.spinningPartsPhase);
+		// The stand-in has no gear progress of its own - its landing gear parts follow it directly (updateToggleParts()), so they tell it. Without one, the gear goes straight to its target.
+		VehicleDefinition def = this.getDefinition();
+		boolean gearFound = false;
+		if (def != null) {
+			for (TogglePart part : def.toggleParts()) {
+				if ("landing_gear".equals(part.trigger()) || "landing_gear_reversed".equals(part.trigger())) {
+					this.landingGearProgress = source.togglePartProgress.getOrDefault(part.part(), this.landingGearProgress);
+					gearFound = true;
+					break;
+				}
+			}
+		}
+		if (!gearFound) {
+			this.landingGearProgress = this.entityData.get(GEAR_DEPLOYED) ? 0f : 1f;
+		}
+		return true;
+	}
+
+	/** The last pose reported for this far vehicle's stand-in (tudursvehiclemod$setFarPose()); null on a real vehicle. */
+	private FarVehiclePose farPoseTarget;
+
+	/** A far vehicle's stand-in (client.farvehicle.FarVehicleProxies): the pose the server last reported, eased towards tick by tick (tudursvehiclemod$stepFarPose()) - or taken at once (snap: a new stand-in). A pose for another definition (lists of the wrong length) is ignored. */
+	public void tudursvehiclemod$setFarPose(FarVehiclePose pose, boolean snap) {
+		VehicleDefinition def = this.getDefinition();
+		if (pose == null || def == null || pose.toggle().length != def.toggleParts().size() || pose.partAngles().length != def.weaponParts().size() * 4) {
+			return;
+		}
+		this.farPoseTarget = pose;
+		this.entityData.set(DESTROYED, pose.destroyed());
+		if (snap) {
+			this.tudursvehiclemod$stepFarPose(1f);
+			this.prevTogglePartProgress.putAll(this.togglePartProgress);
+		}
+	}
+
+	/** Once per client tick for a far vehicle's stand-in, which never ticks itself: its parts move towards the reported pose, and its spinning parts turn. */
+	public void tudursvehiclemod$stepFarPose() {
+		this.tudursvehiclemod$stepFarPose(0.35f);
+	}
+
+	private void tudursvehiclemod$stepFarPose(float ease) {
+		FarVehiclePose pose = this.farPoseTarget;
+		VehicleDefinition def = this.getDefinition();
+		if (pose == null || def == null) {
+			return;
+		}
+		java.util.List<TogglePart> toggles = def.toggleParts();
+		for (int i = 0; i < toggles.size() && i < pose.toggle().length; i++) {
+			String name = toggles.get(i).part();
+			float current = this.togglePartProgress.getOrDefault(name, 0f);
+			float target = (pose.toggle()[i] & 0xFF) / 255f;
+			this.prevTogglePartProgress.put(name, current);
+			float next = current + (target - current) * ease;
+			this.togglePartProgress.put(name, Math.abs(target - next) < 0.002f ? target : next);
+		}
+		java.util.List<com.example.tudursvehiclemod.asset.WeaponPart> parts = def.weaponParts();
+		for (int i = 0; i < parts.size() && i * 4 + 3 < pose.partAngles().length; i++) {
+			String name = parts.get(i).part();
+			tudursvehiclemod$easeAngle(this.weaponPartCurrentYaw, name, pose.partAngles()[i * 4], ease);
+			tudursvehiclemod$easeAngle(this.weaponPartCurrentPitch, name, pose.partAngles()[i * 4 + 1], ease);
+			tudursvehiclemod$easeAngle(this.weaponPartParentCurrentYaw, name, pose.partAngles()[i * 4 + 2], ease);
+			tudursvehiclemod$easeAngle(this.weaponPartParentCurrentPitch, name, pose.partAngles()[i * 4 + 3], ease);
+		}
+		for (com.example.tudursvehiclemod.asset.PartAnimation part : def.spinningParts()) {
+			float previous = this.spinningPartsPhase.getOrDefault(part.part(), 0f);
+			this.prevSpinningPartsPhase.put(part.part(), previous);
+			this.spinningPartsPhase.put(part.part(), previous + part.degreesPerTick() * pose.spin());
+		}
+	}
+
+	private static void tudursvehiclemod$easeAngle(java.util.Map<String, Float> angles, String name, short encoded, float ease) {
+		Float target = FarVehiclePose.decodeAngle(encoded);
+		if (target == null) {
+			angles.remove(name);
+			return;
+		}
+		Float current = angles.get(name);
+		angles.put(name, current == null ? target : current + Mth.wrapDegrees(target - current) * ease);
+	}
+
 	/** Non-interpolated progress (0=closed, 1=open) for a named TogglePart, or 0 if this vehicle has no such part. */
 	public float getTogglePartProgress(String partName) {
 		return this.togglePartProgress.getOrDefault(partName, 0f);
@@ -2569,6 +3008,79 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		float previous = this.prevTogglePartProgress.getOrDefault(partName, 0f);
 		float current = this.togglePartProgress.getOrDefault(partName, 0f);
 		return previous + (current - previous) * tickDelta;
+	}
+
+	/** A toggle part's movement at progress (0 closed - 1 open) as a model-space matrix - exactly the matrix stack VehicleEntityRenderer draws it with: "rotate" about its pivot, "slide" by its offset, "slide_rotate" both (the stack's rotation about the pivot, then its slide - so the slide is along the rotated axes); a landing_gear_reversed part runs the other way. */
+	public static org.joml.Matrix4f tudursvehiclemod$togglePartMatrix(com.example.tudursvehiclemod.asset.TogglePart part, float progress) {
+		if ("landing_gear_reversed".equals(part.trigger())) {
+			progress = 1f - progress;
+		}
+		org.joml.Matrix4f matrix = new org.joml.Matrix4f();
+		boolean rotates = !"slide".equals(part.mode());
+		boolean slides = "slide".equals(part.mode()) || "slide_rotate".equals(part.mode());
+		if (rotates && !(part.axisX() == 0f && part.axisY() == 0f && part.axisZ() == 0f)) {
+			matrix.translate(part.pivotX(), part.pivotY(), part.pivotZ());
+			matrix.rotate(new Quaternionf().fromAxisAngleDeg(part.axisX(), part.axisY(), part.axisZ(), part.maxAngle() * progress));
+			matrix.translate(-part.pivotX(), -part.pivotY(), -part.pivotZ());
+		}
+		if (slides) {
+			matrix.translate(part.offsetX() * progress, part.offsetY() * progress, part.offsetZ() * progress);
+		}
+		return matrix;
+	}
+
+	/** Where a point of the model (model units, as a part's pivot) is now, relative to the vehicle's position (getPosition(tickDelta)) - the same transform the renderer gives the model: the body frame offset, the body orientation, the definition's scale and, for a part moving with a toggle part (asset.PartLinks), that movement. For a light's position (nav_light_parts, search_light_parts); part may be null. */
+	public Vec3 tudursvehiclemod$getModelPointOffset(String part, double x, double y, double z, float tickDelta) {
+		Vector3f point = new Vector3f((float) x, (float) y, (float) z);
+		org.joml.Matrix4f linked = this.tudursvehiclemod$getLinkedParentMatrix(part, null, tickDelta);
+		if (linked != null) {
+			linked.transformPosition(point);
+		}
+		point.mul(this.getDefinition().scale());
+		this.tudursvehiclemod$getBodyOrientation(tickDelta).transform(point);
+		return this.tudursvehiclemod$getBodyFrameOffset(tickDelta).add(point.x, point.y, point.z);
+	}
+
+	/** tudursvehiclemod$getModelPointOffset() as a world position. */
+	public Vec3 tudursvehiclemod$getModelPointWorld(String part, double x, double y, double z, float tickDelta) {
+		return this.getPosition(tickDelta).add(this.tudursvehiclemod$getModelPointOffset(part, x, y, z, tickDelta));
+	}
+
+	/** How a part (an OBJ group) or a weapon's firing positions are moved by the toggle parts they're children of (asset.PartLinks - "child_parts"/"child_weapons", e.g. a folding or swing wing's ailerons, pylons and missiles), at tickDelta: the toggle parts' own movements composed outermost first. null when it's nobody's child. Either side - toggle progress runs on both. */
+	public org.joml.Matrix4f tudursvehiclemod$getLinkedParentMatrix(String part, String weaponName, float tickDelta) {
+		net.minecraft.resources.ResourceLocation id = this.getVehicleDefinitionId();
+		String parent = part != null ? com.example.tudursvehiclemod.asset.PartLinks.parentOfPart(id, part) : null;
+		if (parent == null && weaponName != null) {
+			parent = com.example.tudursvehiclemod.asset.PartLinks.parentOfWeapon(id, weaponName);
+		}
+		if (parent == null) {
+			return null;
+		}
+		java.util.List<com.example.tudursvehiclemod.asset.TogglePart> chain = new java.util.ArrayList<>();
+		java.util.List<com.example.tudursvehiclemod.asset.TogglePart> toggles = this.getDefinition().toggleParts();
+		while (parent != null && chain.size() < com.example.tudursvehiclemod.asset.PartLinks.MAX_DEPTH) {
+			com.example.tudursvehiclemod.asset.TogglePart found = null;
+			for (com.example.tudursvehiclemod.asset.TogglePart toggle : toggles) {
+				if (toggle.part().equals(parent)) {
+					found = toggle;
+					break;
+				}
+			}
+			if (found == null || chain.contains(found)) {
+				break;
+			}
+			chain.add(found);
+			parent = com.example.tudursvehiclemod.asset.PartLinks.parentOfPart(id, found.part());
+		}
+		if (chain.isEmpty()) {
+			return null;
+		}
+		org.joml.Matrix4f matrix = new org.joml.Matrix4f();
+		for (int i = chain.size() - 1; i >= 0; i--) {
+			com.example.tudursvehiclemod.asset.TogglePart toggle = chain.get(i);
+			matrix.mul(tudursvehiclemod$togglePartMatrix(toggle, this.getTogglePartProgress(toggle.part(), tickDelta)));
+		}
+		return matrix;
 	}
 
 	/** Accumulates each declared PartAnimation's spin phase by degreesPerTick()*getSpinningPartSpeedMultiplier() every tick, instead of spinning at a fixed rate regardless of throttle.. */
@@ -3710,6 +4222,23 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 	}
 
 	/** This class extends Entity directly, so vanilla's own default handleFallDamage() - which unconditionally forwards THIS VEHICLE'S OWN accumulated fallDistance to every passenger the instant it lands - was still active. A player-piloted vehicle rarely accumulates much fallDistance (the pilot controls descent), so this went unnoticed; an unmanned vehicle genuinely falling (or descending uncontrolled) accumulates a large fallDistance that gets forwarded in full on touchdown. Lives in this shared base class, so it applies identically to every vehicle type here (Helicopter, VTOL, etc.), not just one - ordinary landing was never meant to hurt whoever's aboard; this vehicle's own separate durability/damage system remains the intended way it takes damage itself. */
+	/** After its own movement, a vehicle that has ended up a little under a runway's deck (the deck rose under it, a hatch runway sits a little higher, or it was skimming the deck on its wings) is put back on top of it, as a step-up would - see RunwayDeckCollision's class doc. */
+	@Override
+	public void move(net.minecraft.world.entity.MoverType type, Vec3 movement) {
+		super.move(type, movement);
+		if (type == net.minecraft.world.entity.MoverType.SELF && !this.noPhysics) {
+			double deck = RunwayDeckCollision.liftOntoDeck(this);
+			if (!Double.isNaN(deck)) {
+				this.setPos(this.getX(), deck, this.getZ());
+				this.setOnGround(true);
+				Vec3 motion = this.getDeltaMovement();
+				if (motion.y < 0) {
+					this.setDeltaMovement(motion.x, 0, motion.z);
+				}
+			}
+		}
+	}
+
 	@Override
 	public boolean causeFallDamage(float fallDistance, float damagePerDistance, DamageSource damageSource) {
 		return false;
@@ -4457,6 +4986,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		}
 		this.entityData.set(HEALTH, 0f);
 		this.tudursvehiclemod$onDestroyed(world);
+		this.tudursvehiclemod$onDestroyedBy(world, 0f);
 	}
 
 	/** Applies amount directly to health, bypassing armor reduction - for gradual damage-over-time mechanics armor shouldn't be able to deflect. */
@@ -4468,7 +4998,175 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		this.entityData.set(HEALTH, Math.max(0f, newHealth));
 		if (newHealth <= 0f) {
 			this.tudursvehiclemod$onDestroyed(world);
+			this.tudursvehiclemod$onDestroyedBy(world, -newHealth);
 		}
+	}
+
+	/** Called right after damage destroyed this vehicle (its health reached 0 and tudursvehiclemod$onDestroyed() ran), with how far the damage went beyond the health it had left (0 for a forced destruction). Nothing by default; AircraftEntity may go straight into a crash. Server side. */
+	protected void tudursvehiclemod$onDestroyedBy(ServerLevel world, float overkill) {
+	}
+
+	/** Whether this vehicle, once destroyed, still takes hits (tudursvehiclemod$hurtWreck()). False by default: a wreck takes no more damage. */
+	protected boolean tudursvehiclemod$takesWreckDamage() {
+		return false;
+	}
+
+	/** A hit on this vehicle once destroyed, when tudursvehiclemod$takesWreckDamage() - damage after armor and damage zones (the wreck's health stays 0). Returns whether it counted. Server side. */
+	protected boolean tudursvehiclemod$hurtWreck(ServerLevel world, DamageSource source, float damage) {
+		return false;
+	}
+
+	/** An explosion at (x, y, z) of power, created at the start of the next server tick like a destroyed vehicle's own (see PENDING_EXPLOSIONS), with the server's blast and block multipliers. */
+	protected void tudursvehiclemod$queueExplosion(ServerLevel world, double x, double y, double z, float power) {
+		PENDING_EXPLOSIONS.add(new PendingExplosion(world, this, x, y, z, power));
+	}
+
+	/** The power of the explosion this vehicle makes when destroyed: by its size, 1-4. */
+	protected float tudursvehiclemod$destructionExplosionPower() {
+		return Mth.clamp((this.getDefinition().width() + this.getDefinition().height()) * 0.5f, 1.0f, 4.0f);
+	}
+
+	/** Where the hit being handled by hurtServer() struck, when its caller knows (tudursvehiclemod$hurtAt()). */
+	private Vec3 pendingImpactPoint;
+
+	/** hurtServer(), for a hit that struck this vehicle at point (world coordinates): a hit inside one of its damage zones (asset.DamageZone) is scaled by that zone. This mod's projectiles hit through this; an addon dealing damage at a known point can too. */
+	public boolean tudursvehiclemod$hurtAt(ServerLevel world, DamageSource source, float amount, Vec3 point) {
+		Vec3 previous = this.pendingImpactPoint;
+		this.pendingImpactPoint = point;
+		try {
+			return this.hurt(source, amount);
+		} finally {
+			this.pendingImpactPoint = previous;
+		}
+	}
+
+	/** The point a hit struck: the one given to tudursvehiclemod$hurtAt(), or an explosion's centre; null for damage that has none (a crash, fire, drowning, a melee hit...). */
+	private Vec3 tudursvehiclemod$impactPoint(DamageSource source) {
+		if (this.pendingImpactPoint != null) {
+			return this.pendingImpactPoint;
+		}
+		if (source != null && source.is(net.minecraft.tags.DamageTypeTags.IS_EXPLOSION)) {
+			return source.getSourcePosition();
+		}
+		return null;
+	}
+
+	/** The damage zone (asset.DamageZone) the world point is in - the first listed, where zones overlap - or null (none there, no point, or the vehicle has no zones). */
+	public com.example.tudursvehiclemod.asset.DamageZone tudursvehiclemod$damageZoneAt(Vec3 point) {
+		if (point == null) {
+			return null;
+		}
+		List<com.example.tudursvehiclemod.asset.DamageZone> zones = com.example.tudursvehiclemod.asset.DamageZone.of(this.getVehicleDefinitionId());
+		if (zones.isEmpty()) {
+			return null;
+		}
+		// Into the model's own coordinates, as the hit detection does (tudursvehiclemod$isWorldPointEnclosedByBody()).
+		org.joml.Vector3f local = new org.joml.Vector3f(
+				(float) (point.x - this.getX()), (float) (point.y - this.getY()), (float) (point.z - this.getZ()));
+		this.getSeatRotationCurrent().conjugate().transform(local);
+		float scale = this.getDefinition().scale();
+		if (scale > 0f) {
+			local.div(scale);
+		}
+		for (com.example.tudursvehiclemod.asset.DamageZone zone : zones) {
+			org.joml.Vector3f test = local;
+			if (zone.part().isPresent()) {
+				// A zone on a moving part: the point back into where it would be with the part at rest, where the box is given.
+				org.joml.Matrix4f partTransform = this.tudursvehiclemod$getPartTransform(zone.part().get());
+				if (partTransform != null) {
+					test = partTransform.invert(new org.joml.Matrix4f()).transformPosition(new org.joml.Vector3f(local));
+				}
+			}
+			if (zone.contains(test.x, test.y, test.z)) {
+				return zone;
+			}
+		}
+		return null;
+	}
+
+	/** How the named moving part is placed right now, in the model's coordinates: a point on the part at rest, transformed by this, is where it is now - as the model is drawn (client.render.VehicleEntityRenderer) and hit (tudursvehiclemod$isNearAnimatedParts(), whose inverse transforms these are). For a weapon part (with its parent stage, if a child), a toggle part (rotate, slide or slide_rotate, by its progress), a spinning part (with its VTOL nacelle's tilt, if it has one) or a VTOL rotor part; null when the vehicle has no moving part by that name. Works on either side. */
+	public org.joml.Matrix4f tudursvehiclemod$getPartTransform(String name) {
+		// A part moving with a toggle part (asset.PartLinks - on a folding/swing wing): that movement on the outside, its own (if any) inside - as drawn. A plain body group that's a child gets the toggle part's movement alone.
+		org.joml.Matrix4f own = this.tudursvehiclemod$getOwnPartTransform(name);
+		org.joml.Matrix4f linked = name == null ? null : this.tudursvehiclemod$getLinkedParentMatrix(name, null, 1.0f);
+		if (linked == null) {
+			return own;
+		}
+		return own == null ? linked : linked.mul(own);
+	}
+
+	/** tudursvehiclemod$getPartTransform() without the toggle parts a part moves with (asset.PartLinks). */
+	private org.joml.Matrix4f tudursvehiclemod$getOwnPartTransform(String name) {
+		VehicleDefinition def = this.getDefinition();
+		if (def == null || name == null) {
+			return null;
+		}
+		for (com.example.tudursvehiclemod.asset.WeaponPart part : def.weaponParts()) {
+			if (!part.part().equals(name)) {
+				continue;
+			}
+			// Parent stage first, then its own (body = own(parent(rest))).
+			org.joml.Matrix4f own = tudursvehiclemod$rotationAbout(this.tudursvehiclemod$getWeaponPartOwnRotation(part, 1.0f),
+					(float) part.pivotX(), (float) part.pivotY(), (float) part.pivotZ());
+			if (part.childInfo().isPresent()) {
+				com.example.tudursvehiclemod.asset.WeaponPart.ChildInfo childInfo = part.childInfo().get();
+				own.mul(tudursvehiclemod$rotationAbout(this.tudursvehiclemod$getWeaponPartParentRotation(part, 1.0f),
+						(float) childInfo.parentPivotX(), (float) childInfo.parentPivotY(), (float) childInfo.parentPivotZ()));
+			}
+			return own;
+		}
+		for (com.example.tudursvehiclemod.asset.TogglePart part : def.toggleParts()) {
+			if (!part.part().equals(name)) {
+				continue;
+			}
+			float progress = this.getTogglePartProgress(part.part());
+			if ("landing_gear_reversed".equals(part.trigger())) {
+				progress = 1f - progress;
+			}
+			org.joml.Matrix4f rotate = tudursvehiclemod$rotationAbout(
+					tudursvehiclemod$safeAxisAngleDeg(part.axisX(), part.axisY(), part.axisZ(), part.maxAngle() * progress), part.pivotX(), part.pivotY(), part.pivotZ());
+			org.joml.Matrix4f slide = new org.joml.Matrix4f().translation(part.offsetX() * progress, part.offsetY() * progress, part.offsetZ() * progress);
+			if ("slide".equals(part.mode())) {
+				return slide;
+			}
+			if ("slide_rotate".equals(part.mode())) {
+				// Rotated first, then slid.
+				return slide.mul(rotate);
+			}
+			return rotate;
+		}
+		for (com.example.tudursvehiclemod.asset.PartAnimation part : def.spinningParts()) {
+			if (!part.part().equals(name)) {
+				continue;
+			}
+			org.joml.Matrix4f spin = tudursvehiclemod$rotationAbout(
+					tudursvehiclemod$safeAxisAngleDeg(part.axisX(), part.axisY(), part.axisZ(), this.getSpinningPartPhase(part.part())), part.pivotX(), part.pivotY(), part.pivotZ());
+			if (part.vtolRotorParent().isPresent() && this instanceof VtolEntity vtol) {
+				for (com.example.tudursvehiclemod.asset.VtolRotorPart parentRotor : def.vtolRotorParts()) {
+					if (parentRotor.part().equals(part.vtolRotorParent().get())) {
+						// Its own spin first, then the nacelle's tilt.
+						return tudursvehiclemod$rotationAbout(tudursvehiclemod$safeAxisAngleDeg(parentRotor.axisX(), parentRotor.axisY(), parentRotor.axisZ(),
+								com.example.tudursvehiclemod.asset.VtolRotorPart.resolveAngleDegrees(vtol.getVtolTiltProgress())),
+								parentRotor.pivotX(), parentRotor.pivotY(), parentRotor.pivotZ()).mul(spin);
+					}
+				}
+			}
+			return spin;
+		}
+		if (this instanceof VtolEntity vtol) {
+			for (com.example.tudursvehiclemod.asset.VtolRotorPart part : def.vtolRotorParts()) {
+				if (part.part().equals(name)) {
+					return tudursvehiclemod$rotationAbout(tudursvehiclemod$safeAxisAngleDeg(part.axisX(), part.axisY(), part.axisZ(),
+							com.example.tudursvehiclemod.asset.VtolRotorPart.resolveAngleDegrees(vtol.getVtolTiltProgress())), part.pivotX(), part.pivotY(), part.pivotZ());
+				}
+			}
+		}
+		return null;
+	}
+
+	/** The rotation about the pivot point, as a matrix: translate to the pivot, rotate, translate back. */
+	private static org.joml.Matrix4f tudursvehiclemod$rotationAbout(org.joml.Quaternionf rotation, float pivotX, float pivotY, float pivotZ) {
+		return new org.joml.Matrix4f().translation(pivotX, pivotY, pivotZ).rotate(rotation).translate(-pivotX, -pivotY, -pivotZ);
 	}
 
 	@Override
@@ -4476,20 +5174,40 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		if (!(this.level() instanceof net.minecraft.server.level.ServerLevel world)) {
 			return false;
 		}
-		if (this.isRemoved() || this.tudursvehiclemod$isDestroyed()) {
+		if (this.isRemoved()) {
+			return false;
+		}
+		boolean wreck = this.tudursvehiclemod$isDestroyed();
+		if (wreck && !this.tudursvehiclemod$takesWreckDamage()) {
 			return false;
 		}
 		VehicleDefinition def = this.getDefinition();
-		float reduced = amount * def.armorDamageFactor();
-		if (reduced < def.armorMinDamage()) {
+		// A hit inside one of the vehicle's damage zones (asset.DamageZone) uses that zone's multiplier and minimum instead of the vehicle's own.
+		com.example.tudursvehiclemod.asset.DamageZone zone = this.tudursvehiclemod$damageZoneAt(this.tudursvehiclemod$impactPoint(source));
+		float factor = zone != null ? zone.damageFactor() : def.armorDamageFactor();
+		float minimum = zone != null ? zone.minDamage() : def.armorMinDamage();
+		float reduced = amount * factor;
+		if (reduced < minimum) {
 			return false; // below the minimum threshold - no effect at all
 		}
 		// ArmorMaxDamage - caps the reduced damage, rounding it DOWN to this value rather than letting a single huge hit apply in full - per MC Heli's own documented..
 		reduced = Math.min(reduced, def.armorMaxDamage());
+		if (wreck) {
+			return this.tudursvehiclemod$hurtWreck(world, source, reduced);
+		}
+		// Status effects: a severe one makes every hit do more (damageTakenMultiplier), and a weapon's hit or an explosion may cause new ones.
+		com.example.tudursvehiclemod.entity.status.VehicleStatusEffects status = this.tudursvehiclemod$getStatusEffects();
+		reduced *= status.damageMultiplier();
 		float newHealth = this.getHealth() - reduced;
 		this.entityData.set(HEALTH, Math.max(0f, newHealth));
 		if (newHealth <= 0f) {
 			this.tudursvehiclemod$onDestroyed(world);
+			this.tudursvehiclemod$onDestroyedBy(world, -newHealth);
+		} else if (com.example.tudursvehiclemod.entity.status.VehicleStatusEffects.isHit(source, this.pendingImpactPoint != null)) {
+			// The weapon's own StatusEffectChance: its round, or its round's explosion (whose direct entity is the round).
+			float weaponChance = source != null && source.getDirectEntity() instanceof com.example.tudursvehiclemod.entity.projectile.VehicleProjectileEntity round
+					? round.tudursvehiclemod$getStatusEffectChance() : 1f;
+			status.onHit(world, reduced, weaponChance);
 		}
 		return true;
 	}
@@ -4509,19 +5227,20 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		java.util.List<PendingExplosion> toProcess = new java.util.ArrayList<>(PENDING_EXPLOSIONS);
 		PENDING_EXPLOSIONS.clear();
 		for (PendingExplosion pending : toProcess) {
-			pending.world().explode(pending.source(), pending.x(), pending.y(), pending.z(), pending.power(), false,
+			// With the server's blast and block destruction multipliers (DamageScaling).
+			DamageScaling.explode(pending.world(), pending.source(), pending.x(), pending.y(), pending.z(), pending.power(), false,
 					net.minecraft.world.level.Level.ExplosionInteraction.MOB);
 		}
 	}
 
-	/** Explodes once and ejects every passenger when this vehicle's own health reaches 0, but. */
+	/** Explodes once when this vehicle's health reaches 0, and marks it destroyed. Passengers stay aboard (see below). */
 	private void tudursvehiclemod$onDestroyed(ServerLevel world) {
-		float explosionPower = Mth.clamp(
-				(this.getDefinition().width() + this.getDefinition().height()) * 0.5f, 1.0f, 4.0f);
+		// A wreck has no status effects left to show or repair.
+		this.tudursvehiclemod$getStatusEffects().clearAll();
+		float explosionPower = this.tudursvehiclemod$destructionExplosionPower();
 		// Per PENDING_EXPLOSIONS' own doc: deferred to next tick rather than created immediately, to break a recursive chain-reaction stack overflow through several clustered vehicles.
 		PENDING_EXPLOSIONS.add(new PendingExplosion(world, this, this.getX(), this.getY(), this.getZ(), explosionPower));
-		// A vehicle WITHOUT enableEjectionSeat now simply leaves every remaining passenger mounted on the wreck, undamaged, until they choose to dismount themselves - no forced dismount (this.removeAllPassengers() is skipped for this case entirely) and no damage at all. A vehicle WITH enableEjectionSeat instead ejects every remaining passenger via tudursvehiclemod$tryEjectSeat() (see that method's own doc for the launch-and-auto-parachute mechanism), which already dealt no damage of its own to begin with. EXCEPT a player actively piloting this aircraft under Carrier control (see AircraftEntity's own carrierPlayerControlled doc), returned safely to their own recorded mothership seat instead, checked FIRST regardless of which of the two paths above would otherwise apply - an already-established safe return takes priority over either. Falls through to the normal handling below if the return itself doesn't succeed (mothership gone, seat already occupied, mount failed for any other reason) - a player left with no vehicle at all is worse than one who's merely ejected/left mounted like usual. Snapshotted into a fresh list first (rather than iterating tudursvehiclemod$getRealPassengerList() directly) since stopRiding() (this method's own eject/mothership-return paths, or the player themselves later) structurally modifies riding state, which could otherwise corrupt iteration if that method's own underlying list ever turned out to be a live view rather than a true copy.
-		boolean hasEjectionSeat = this.getDefinition().enableEjectionSeat();
+		// Every passenger stays aboard the wreck, undamaged, until they get off themselves (the dismount key, or Alt+Space on a vehicle with enableEjectionSeat - tudursvehiclemod$tryEjectSeat()). Destruction used to eject everyone on an ejection-seat vehicle automatically; the seat is the occupant's choice now, as in MC Heli. The exceptions put a player back where they came from instead of leaving them on a wreck: a player piloting this aircraft under Carrier control returns to their mothership seat (AircraftEntity's carrierPlayerControlled), a Midget's crew to its mothership (tudursvehiclemod$tryReturnPlayerOnDestroyed()), a remote controller to their station (tudursvehiclemod$tryExitRemoteControl() below). If such a return fails (mothership gone, seat taken), the player simply stays aboard like everyone else. Snapshotted into a fresh list first since a return calls stopRiding().
 		for (Entity passenger : new java.util.ArrayList<>(this.tudursvehiclemod$getRealPassengerList())) {
 			if (passenger instanceof ServerPlayer player
 					&& this instanceof AircraftEntity aircraft
@@ -4532,15 +5251,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			if (passenger instanceof ServerPlayer player && this.tudursvehiclemod$tryReturnPlayerOnDestroyed(world, player)) {
 				continue;
 			}
-			// The remote controller goes back to their station below (tudursvehiclemod$tryExitRemoteControl()) rather than being ejected at the wreck.
-			if (this.remoteControllerId != null && this.remoteControllerId.equals(passenger.getUUID())) {
-				continue;
-			}
-			if (hasEjectionSeat) {
-				this.tudursvehiclemod$tryEjectSeat(passenger);
-			}
 		}
-		// Per this method's own doc: deliberately no removeAllPassengers() call here anymore at all. A hasEjectionSeat vehicle's own tudursvehiclemod$tryEjectSeat() calls above already dismount each passenger they actually eject - nothing left to remove. A vehicle without an ejection seat leaves every remaining passenger mounted on the wreck, undamaged, until they choose to dismount themselves (per this method's own doc).
 		this.entityData.set(DESTROYED, true);
 		// A destroyed vehicle can no
 		// longer be remote-controlled at all - ends any active session
@@ -4794,6 +5505,12 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		// SAME bodyOrientation already computed below for the actual
 		// firing DIRECTION) makes the mount POSITION follow the vehicle's
 		// own full current attitude too, not just its yaw.
+		// A weapon part that's a toggle part's child (asset.PartLinks), or a weapon named in "child_weapons": the firing position moves with the toggle part too - a folding/swing wing's guns and pylons.
+		org.joml.Matrix4f linked = this.tudursvehiclemod$getLinkedParentMatrix(associatedPart.map(com.example.tudursvehiclemod.asset.WeaponPart::part).orElse(null), weapon.weaponName(), 1.0f);
+		if (linked != null) {
+			Vector3f moved = linked.transformPosition((float) weaponOffset.x, (float) weaponOffset.y, (float) weaponOffset.z, new Vector3f());
+			weaponOffset = new Vec3(moved.x, moved.y, moved.z);
+		}
 		Quaternionf bodyOrientation = this.tudursvehiclemod$getBodyOrientation();
 		Vector3f mountOffsetVec = new Vector3f((float) weaponOffset.x, (float) weaponOffset.y, (float) weaponOffset.z);
 		bodyOrientation.transform(mountOffsetVec);
@@ -4931,7 +5648,8 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 
 	/** Car takes damage colliding with a living entity (crash); Tank doesn't; Unknown behaves like neither (ported from MC Heli's WeightType directive - undefined for anything but Tank/Car). */
 	private void tudursvehiclemod$handleWeightTypeMobCollision(VehicleDefinition def) {
-		if (def.weightType() != com.example.tudursvehiclemod.asset.WeightType.CAR) {
+		// A Car has its own running-into-mobs handling, whatever its weight_type (CarEntity.tudursvehiclemod$checkMobCollision()).
+		if (def.weightType() != com.example.tudursvehiclemod.asset.WeightType.CAR || this instanceof CarEntity) {
 			return;
 		}
 		double speed = this.getDeltaMovement().horizontalDistance();
@@ -5511,7 +6229,8 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 
 	/** This vehicle's own current steering angle (degrees) - proportional to the current sideways (A/D) input, matching WheelPart's own steerAngle at full deflection. Shared by every WheelPart/SteeringWheelPart on this vehicle (MC Heli has no notion of independently-steerable wheel groups - every steered wheel/steering wheel model turns together). */
 	private float tudursvehiclemod$getSteeringFraction() {
-		return (float) this.getSyncedSidewaysInput();
+		// As other players see it too, not only the driver (tudursvehiclemod$getVisualSidewaysInput()).
+		return this.tudursvehiclemod$getVisualSidewaysInput();
 	}
 
 	/** Eased separately from getSteeringFraction() (which stays instant, still driving WheelPart directly) - only the in-cabin steering wheel prop visibly benefits from easing. Tracks a fraction (-1.1), not an angle. */
@@ -5538,6 +6257,36 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		float angleDeg = this.tudursvehiclemod$getSteeringFraction() * wheelPart.steerAngle();
 		return new Quaternionf().rotateAxis((float) Math.toRadians(angleDeg),
 				(float) wheelPart.steerAxisX(), (float) wheelPart.steerAxisY(), (float) wheelPart.steerAxisZ());
+	}
+
+	/** The pitch rate the elevators (asset.ElevatorParts) follow, degrees a tick (positive: nose up), at tickDelta - client side, for rendering. 0 here; AircraftEntity follows its pitching. */
+	public float tudursvehiclemod$getElevatorPitchRate(float tickDelta) {
+		return 0f;
+	}
+
+	/** The yaw rate the rudders (asset.ElevatorParts.rudders()) follow, degrees a tick (positive: nose right), at tickDelta - client side, for rendering. 0 here; AircraftEntity follows its yawing. */
+	public float tudursvehiclemod$getRudderYawRate(float tickDelta) {
+		return 0f;
+	}
+
+	/** An elevator's rotation about its own pivot (asset.ElevatorPart): in proportion to the pitch rate up to its fullRate, maxAngle from there on. */
+	public Quaternionf tudursvehiclemod$getElevatorRotation(com.example.tudursvehiclemod.asset.ElevatorPart elevator, float tickDelta) {
+		return tudursvehiclemod$controlSurfaceRotation(elevator, this.tudursvehiclemod$getElevatorPitchRate(tickDelta));
+	}
+
+	/** A rudder's rotation about its own pivot (asset.ElevatorPart, from "rudder_parts"): in proportion to the yaw rate up to its fullRate, maxAngle from there on. */
+	public Quaternionf tudursvehiclemod$getRudderRotation(com.example.tudursvehiclemod.asset.ElevatorPart rudder, float tickDelta) {
+		return tudursvehiclemod$controlSurfaceRotation(rudder, this.tudursvehiclemod$getRudderYawRate(tickDelta));
+	}
+
+	private static Quaternionf tudursvehiclemod$controlSurfaceRotation(com.example.tudursvehiclemod.asset.ElevatorPart surface, float rate) {
+		float deflection = Mth.clamp(rate / Math.max(0.01f, surface.fullRate()), -1f, 1f);
+		float angleDeg = deflection * surface.maxAngle();
+		if (angleDeg == 0f || (surface.axisX() == 0.0 && surface.axisY() == 0.0 && surface.axisZ() == 0.0)) {
+			return new Quaternionf();
+		}
+		return new Quaternionf().rotateAxis((float) Math.toRadians(angleDeg),
+				(float) surface.axisX(), (float) surface.axisY(), (float) surface.axisZ());
 	}
 
 	/** SteeringWheelPart's own rotation, proportional to the smoothed/interpolated steering fraction up to maxAngle - unlike WheelPart, this IS the entire rotation (no separate spin stage). */
@@ -6022,6 +6771,12 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 				this.level(), shooter, projectileItem.getDefaultInstance(),
 				com.example.tudursvehiclemod.asset.WeaponStatsLoader.get(weapon.weaponName()), this.weaponMode[weaponIndex]);
 		projectile.tudursvehiclemod$setFiringVehicle(this);
+		// TracerRatio: the first of every n rounds this weapon fires is a tracer (asset.WeaponEffects).
+		com.example.tudursvehiclemod.asset.WeaponEffects effects = com.example.tudursvehiclemod.asset.WeaponStatsLoader.get(weapon.weaponName()).effects();
+		if (effects.hasTracers()) {
+			int shot = this.tudursvehiclemod$tracerShotCounts.merge(weaponIndex, 1, Integer::sum) - 1;
+			projectile.tudursvehiclemod$setTracer(effects.isTracerShot(shot), effects.tracerColor(), effects.tracerBrightness());
+		}
 
 		// Cycle through this weapon's own firing positions, one per shot (wrapping back to the first after the last).
 		WeaponSpawnInfo spawnInfo = tudursvehiclemod$computeWeaponSpawnPos(def, weapon, weaponIndex);
@@ -6221,6 +6976,8 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			}
 		}
 
+		// Which vehicle fired it and where its muzzle was - a client shows the round leaving the muzzle where it sees this vehicle, not where the server was when it fired (client.render.ProjectileLaunchCompensation).
+		projectile.tudursvehiclemod$recordLaunch(this);
 		this.level().addFreshEntity(projectile);
 		projectile.tudursvehiclemod$forceLoadSpawnChunk();
 		this.weaponCooldowns[weaponIndex] = weapon.cooldownTicks();
@@ -6405,6 +7162,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			Vec3 cartDir = new Vec3(-Math.sin(cartYawRad) * Math.cos(cartPitchRad), -Math.sin(cartPitchRad),
 					Math.cos(cartYawRad) * Math.cos(cartPitchRad));
 			cartridgeEntity.setDeltaMovement(cartDir.scale(cart.acceleration()));
+			cartridgeEntity.tudursvehiclemod$recordLaunch(this);
 			this.level().addFreshEntity(cartridgeEntity);
 		});
 	}
@@ -6458,9 +7216,17 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 				new com.example.tudursvehiclemod.network.WeaponFireSoundPayload(
 						weapon.sound().get(), spawnPos.x, spawnPos.y, spawnPos.z,
 						weapon.soundVolume(), weapon.soundPitch(), weapon.soundPitchRandom());
-		for (net.minecraft.server.level.ServerPlayer tracking :
-				com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.PlayerLookup.tracking(this)) {
+		java.util.Collection<net.minecraft.server.level.ServerPlayer> trackingPlayers = com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.PlayerLookup.tracking(this);
+		for (net.minecraft.server.level.ServerPlayer tracking : trackingPlayers) {
 			com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.ServerPlayNetworking.send(tracking, soundPayload);
+		}
+		// Players drawing this vehicle as a far vehicle (FarVehicleSync) hear it too, as far as the sound carries (128 blocks at volume 1 - client.sound.WeaponFireSoundManager).
+		if (this.level() instanceof ServerLevel farLevel) {
+			for (net.minecraft.server.level.ServerPlayer far : FarVehicleSync.farListeners(farLevel, spawnPos, 128.0 * Math.max(0f, weapon.soundVolume()), trackingPlayers)) {
+				if (far != shooter) {
+					com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.ServerPlayNetworking.send(far, soundPayload);
+				}
+			}
 		}
 		// The shooter themselves might not be "tracking" their own mount in the usual sense (they're riding it, not observing it from outside). that concern simply doesn't apply without an actual shooter, so this whole extra send is skipped entirely in that case.
 		if (shooter != null && !com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.PlayerLookup.tracking(this).contains(shooter)) {
@@ -9619,7 +10385,9 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			LoadedProjectiles.markVehicleHit(projectile);
 			float damageAmount = tudursvehiclemod$estimateProjectileDamage(projectile);
 			net.minecraft.world.damagesource.DamageSource damageSource = tudursvehiclemod$estimateProjectileDamageSource(projectile, serverWorld);
-			this.hurt(damageSource, damageAmount);
+			if (damageAmount > 0f) {
+				this.tudursvehiclemod$hurtAt(serverWorld, damageSource, damageAmount, hit.contact());
+			}
 			// A hit registered through this custom
 			// mesh-based path went straight to a plain discard() with no
 			// explosion/effects at all, unlike vanilla's own onEntityHit/
@@ -9789,7 +10557,10 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			return null;
 		}
 		AbstractVehicleEntity vehicle = hit.vehicle();
-		vehicle.hurt(tudursvehiclemod$estimateProjectileDamageSource(projectile, world), tudursvehiclemod$estimateProjectileDamage(projectile));
+		float damage = tudursvehiclemod$estimateProjectileDamage(projectile);
+		if (damage > 0f) {
+			vehicle.tudursvehiclemod$hurtAt(world, tudursvehiclemod$estimateProjectileDamageSource(projectile, world), damage, hit.contact());
+		}
 		return vehicle;
 	}
 
@@ -9802,10 +10573,10 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		return owner != null && owner.getVehicle() == this;
 	}
 
-	/** VehicleProjectileEntity exposes its own base damage directly; other projectile types (vanilla arrows/tridents, whose damage accessor isn't reliably available across mappings) fall back to a velocity-scaled estimate. */
+	/** VehicleProjectileEntity exposes its own base damage directly (times the server's weapon damage multiplier - DamageScaling); other projectile types (vanilla arrows/tridents, whose damage accessor isn't reliably available across mappings) fall back to a velocity-scaled estimate. */
 	private static float tudursvehiclemod$estimateProjectileDamage(net.minecraft.world.entity.projectile.Projectile projectile) {
 		if (projectile instanceof com.example.tudursvehiclemod.entity.projectile.VehicleProjectileEntity vehicleProjectile) {
-			return vehicleProjectile.tudursvehiclemod$getDamage();
+			return DamageScaling.scaleWeaponDamage(vehicleProjectile.tudursvehiclemod$getDamage());
 		}
 		double speed = projectile.getDeltaMovement().length();
 		return (float) net.minecraft.util.Mth.clamp(speed * 6.0, 1.0, 10.0);
@@ -9866,10 +10637,10 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		positionUpdater.accept(passenger, targetX, targetY, targetZ);
 	}
 
-	/** MC Heli's CameraPosition: which cameraPositions() entry is active for the assigned seat. Unsynced/client-only field - only ever read from client-side camera code (CameraMixin) for the local player's own view. */
-	private int cameraPositionIndex = 0;
+	/** MC Heli's CameraPosition: which cameraPositions() entry is active, per seat (seat index -> entry index; absent = the first). Unsynced/client-only - only ever read from client-side camera code (CameraMixin) for the local player's own view. Kept per seat, so moving to another seat starts from that seat's own choice rather than carrying the old seat's index over. */
+	private final java.util.Map<Integer, Integer> cameraPositionIndex = new java.util.HashMap<>();
 
-	/** Cycles cameraPositionIndex forward (wrapping), via the client's own camera-switch key (a new key, separate from hatch/canopy's 'H'). No-op if fewer than 2 camera positions are configured. */
+	/** Cycles cameraPositionIndex forward (wrapping), via the client's own camera-switch key (a new key, separate from hatch/canopy's 'H'), for that seat only. No-op if fewer than 2 camera positions are configured. */
 	public void tudursvehiclemod$cycleCameraPosition(int seatIndex) {
 		java.util.List<SeatDefinition> seats = this.getDefinition().seats();
 		if (seatIndex < 0 || seatIndex >= seats.size()) {
@@ -9879,7 +10650,35 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		if (count < 2) {
 			return;
 		}
-		this.cameraPositionIndex = (this.cameraPositionIndex + 1) % count;
+		this.cameraPositionIndex.merge(seatIndex, 1, (old, one) -> (old + one) % count);
+	}
+
+	/** The cameraPositions() entry passenger is viewing from now (its seat's current choice - tudursvehiclemod$cycleCameraPosition()), or null when its seat has none (it looks from the seat itself). */
+	public com.example.tudursvehiclemod.asset.CameraPositionEntry tudursvehiclemod$getActiveCameraPosition(Entity passenger) {
+		VehicleDefinition def = this.getDefinition();
+		int index = this.tudursvehiclemod$getAssignedSeatIndex(passenger);
+		if (def == null || index < 0 || index >= def.seats().size()) {
+			return null;
+		}
+		java.util.List<com.example.tudursvehiclemod.asset.CameraPositionEntry> cameras = def.seats().get(index).cameraPositions();
+		if (cameras.isEmpty()) {
+			return null;
+		}
+		return cameras.get(this.cameraPositionIndex.getOrDefault(index, 0) % cameras.size());
+	}
+
+	/** How far (in blocks) passenger's active camera position is from where it would look from without one - its seat raised by its eye height. A camera far from that (a chase view behind the vehicle) shows the passenger's own body (client.mixin.CameraMixin). */
+	public double tudursvehiclemod$getCameraDistanceFromSeatEye(Entity passenger) {
+		com.example.tudursvehiclemod.asset.CameraPositionEntry camera = this.tudursvehiclemod$getActiveCameraPosition(passenger);
+		if (camera == null) {
+			return 0.0;
+		}
+		SeatDefinition seat = this.getDefinition().seats().get(this.tudursvehiclemod$getAssignedSeatIndex(passenger));
+		double scale = this.getDefinition().scale();
+		double dx = (camera.x() - seat.offsetX()) * scale;
+		double dy = camera.y() * scale - (seat.offsetY() * scale + passenger.getEyeHeight());
+		double dz = (camera.z() - seat.offsetZ()) * scale;
+		return Math.sqrt(dx * dx + dy * dy + dz * dz);
 	}
 
 	/** Where `passenger`'s EYE should be, given the vehicle's full (render- interpolated) yaw/pitch/roll. */
@@ -9899,7 +10698,7 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 			// entry via tudursvehiclemod$cycleCameraPosition() (see that
 			// method's own doc for why 'H' itself couldn't be reused here).
 			com.example.tudursvehiclemod.asset.CameraPositionEntry cameraPosition =
-					seat.cameraPositions().get(this.cameraPositionIndex % seat.cameraPositions().size());
+					seat.cameraPositions().get(this.cameraPositionIndex.getOrDefault(index, 0) % seat.cameraPositions().size());
 			local = new org.joml.Vector3f(
 					(float) (cameraPosition.x() * def.scale()),
 					(float) (cameraPosition.y() * def.scale()),
@@ -9939,12 +10738,13 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		this.entityData.set(HEALTH, view.getFloatOr("Health", this.getDefinition().maxHealth()));
 		this.entityData.set(DESTROYED, view.getBooleanOr("Destroyed", false));
 		this.entityData.set(SEARCH_LIGHT_ON, view.getBooleanOr("SearchLightOn", false));
-		this.entityData.set(NAV_LIGHTS_ON, view.getBooleanOr("NavLightsOn", true));
+		this.entityData.set(NAV_LIGHTS_ON, view.getBooleanOr("NavLightsOn", false));
 		// This was never actually persisted at all, so it silently reset to its own default (empty string, decoding to every seat unassigned/-1) on any entity reload.
 		this.entityData.set(SEAT_ASSIGNMENTS, view.getStringOr("SeatAssignments", ""));
 		// See writeCustomData()'s own identical note for the full reasoning.
 		this.entityData.set(THROTTLE, view.getFloatOr("Throttle", 0f));
 		this.cruiseSpeed = view.getFloatOr("CruiseSpeed", 0f);
+		this.tudursvehiclemod$getStatusEffects().load(view.getStringOr("StatusEffects", ""));
 		// Once drawn, a wreck's own sinking attitude is saved with it. Deliberately saved only from the moment it is DRAWN, not from spawn - a healthy vehicle has no sinking data to carry, which was the whole point of moving the draw to the moment of destruction in the first place. A vehicle that never sank writes nothing and reads back the 0 default.
 		this.entityData.set(SINK_PATTERN, view.getIntOr("SinkPattern", 0));
 		this.entityData.set(SINK_TICKS, view.getIntOr("SinkTicks", 0));
@@ -10002,6 +10802,11 @@ public abstract class AbstractVehicleEntity extends Entity implements MeshedEnti
 		// A reload silently resets a moving vehicle back to a dead stop server-side (THROTTLE/cruiseSpeed both defaulting to 0), even though its own last-saved velocity/position looked like it should still be under way.
 		view.putFloat("Throttle", this.entityData.get(THROTTLE));
 		view.putFloat("CruiseSpeed", this.cruiseSpeed);
+		// Status effects (VehicleStatusEffects.save()) - only when it has any.
+		String statusEffectsSaved = this.tudursvehiclemod$getStatusEffects().save();
+		if (!statusEffectsSaved.isEmpty()) {
+			view.putString("StatusEffects", statusEffectsSaved);
+		}
 		// Only written once a wreck actually has a sinking attitude - see readCustomData()'s own note for why a healthy vehicle deliberately stores nothing.
 		if (this.entityData.get(SINK_PATTERN) != 0) {
 			view.putInt("SinkPattern", this.entityData.get(SINK_PATTERN));

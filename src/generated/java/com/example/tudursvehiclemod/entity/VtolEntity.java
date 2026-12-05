@@ -160,6 +160,11 @@ public class VtolEntity extends AircraftEntity {
 
 	@Override
 	protected void updateVehicleMovement(VehicleDefinition def) {
+		// A crash, in either mode, and a belly landing in helicopter mode move as AircraftEntity's own do (no control either way).
+		if (this.tudursvehiclemod$isCrashed() || (this.tudursvehiclemod$isBellyLanded() && isHelicopterMode())) {
+			super.updateVehicleMovement(def);
+			return;
+		}
 		// Checked FIRST, before even the takeoff dispatch just below, so it takes priority regardless of which mode this vehicle happens to currently be in. See tudursvehiclemod$updateVtolDroneLanding()'s own doc for the full routine.
 		if (this.tudursvehiclemod$getDroneLandingCenter() != null) {
 			tudursvehiclemod$updateVtolDroneLanding(def);
@@ -284,7 +289,7 @@ public class VtolEntity extends AircraftEntity {
 		float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
 		float newYaw = stepTowardAngle(this.getYRot(), desiredYaw, effectiveTurnRate);
 
-		float baseApproachSpeed = def.maxSpeed() * Math.max(homePoint.speedFraction(), 0.3f);
+		float baseApproachSpeed = this.tudursvehiclemod$getScaledMaxSpeed() * Math.max(homePoint.speedFraction(), 0.3f);
 		float decelFactor = (float) Mth.clamp(horizontalDistance / 20.0, 0.2, 1.0);
 		float cruiseSpeedTarget = baseApproachSpeed * decelFactor;
 
@@ -430,7 +435,10 @@ public class VtolEntity extends AircraftEntity {
 			boolean pilotJumping = tudursvehiclemod$isPilotJumping(player);
 			float throttle = getThrottle();
 			// This vehicle's own vertical throttle logic (helicopter mode) never checked fuel at all, matching HelicopterEntity's own identical bug - letting it keep flying (or even climbing) with an empty tank. Out of fuel, throttle can only ever decrease (autorotation-style controlled descent), regardless of whatever the player is actually pressing.
-			if (this.tudursvehiclemod$isOutOfFuel()) {
+			// An engine failure limits the lift as it does any throttle (0.5 a hover) - down like an empty tank once the engine has stopped.
+			float verticalMax = this.tudursvehiclemod$getEngineThrottleCap();
+			float verticalBefore = throttle;
+			if (this.tudursvehiclemod$isEngineStopped()) {
 				throttle = Math.max(0f, throttle - VTOL_VERTICAL_THROTTLE_STEP);
 			} else if (pilotJumping && !this.isDescending()) {
 				throttle = Math.min(1f, throttle + VTOL_VERTICAL_THROTTLE_STEP);
@@ -440,6 +448,10 @@ public class VtolEntity extends AircraftEntity {
 				throttle = Math.max(verticalReturnTarget, throttle - verticalReturnStep);
 			} else if (throttle < verticalReturnTarget) {
 				throttle = Math.min(verticalReturnTarget, throttle + verticalReturnStep);
+			}
+			if (throttle > verticalMax) {
+				// Above what the damaged engine gives (just damaged while climbing): down towards it, however the controls are held.
+				throttle = Math.max(verticalMax, Math.min(throttle, verticalBefore) - VTOL_VERTICAL_THROTTLE_STEP);
 			}
 			setThrottleDirect(throttle);
 
@@ -505,7 +517,7 @@ public class VtolEntity extends AircraftEntity {
 			// Scaled by def.vtolHoverSpeedFraction() instead now (10% of
 			// maxSpeed by default - see that field's own doc), a
 			// project-specific, per-vehicle-configurable directive.
-			float vtolHoverSpeed = def.maxSpeed() * def.vtolHoverSpeedFraction();
+			float vtolHoverSpeed = this.tudursvehiclemod$getScaledMaxSpeed() * def.vtolHoverSpeedFraction();
 			Vec3 targetHorizontal = effectivelyGrounded ? Vec3.ZERO
 					: forward.scale(forwardInput * vtolHoverSpeed).add(right.scale(lateralInput * vtolHoverSpeed));
 			// Right after a toHelicopter
@@ -618,8 +630,8 @@ public class VtolEntity extends AircraftEntity {
 		// sudden drop/recovery-pitch cycle that reads as violent
 		// vertical shaking. Computed HERE, before that decision, so it
 		// can actually gate it now instead.
-		float speedFraction = def.maxSpeed() > 0.001f
-				? Mth.clamp(this.cruiseSpeed / (def.maxSpeed() * 0.6f), 0f, 1f) : 1f;
+		float speedFraction = this.tudursvehiclemod$getScaledMaxSpeed() > 0.001f
+				? Mth.clamp(this.cruiseSpeed / (this.tudursvehiclemod$getScaledMaxSpeed() * 0.6f), 0f, 1f) : 1f;
 		// Per this same reasoning: for a toAircraft transition
 		// specifically, the transition itself is no longer allowed to
 		// actually FINISH (flip HELICOPTER_MODE, let TRANSITION_TICKS_REMAINING
@@ -823,7 +835,7 @@ public class VtolEntity extends AircraftEntity {
 		float[] current = extractYawPitchRoll(this.orientation);
 		float baseSmoothing = 0.3f;
 		float newYaw = current[0] + Mth.wrapDegrees(this.groundAttitudeTargetYaw - current[0]) * baseSmoothing;
-		float newPitch = current[1] + (-def.onGroundPitch() - current[1]) * baseSmoothing;
+		float newPitch = current[1] + (-this.tudursvehiclemod$groundPitch(def) - current[1]) * baseSmoothing;
 		float rollSmoothing = Math.min(1f, baseSmoothing * GROUND_ROLL_SMOOTHING_MULTIPLIER);
 		float newRoll = current[2] + (0f - current[2]) * rollSmoothing;
 		this.setOrientationFromEuler(newYaw, newPitch, newRoll);

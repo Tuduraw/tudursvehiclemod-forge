@@ -29,9 +29,39 @@ public class VehicleDefinitionReloadListener implements SimpleSynchronousResourc
 		return new net.minecraft.resources.ResourceLocation("tudursvehiclemod", "vehicle_definitions");
 	}
 
+	/** What a reload reads from the vehicle files beside the definitions themselves - kept outside the VehicleDefinition record (which addon mods build in code), each in its own side map, by vehicle id. Every file read goes through read(); apply() puts them all in place, before VehicleRegistry.setAll() (which works out the belly landing offsets left from the explicit ones). */
+	private static final class Extras {
+		final Map<ResourceLocation, java.util.List<DamageZone>> zones = new HashMap<>();
+		final Map<ResourceLocation, Float> bellyOffsets = BellyLandingOffsets.newMap();
+		final Map<ResourceLocation, Float> statusChances = StatusEffectChances.newMap();
+		final Map<ResourceLocation, ElevatorParts.Surfaces> elevators = ElevatorParts.newMap();
+		final Map<ResourceLocation, RollSettings.Values> rolls = RollSettings.newMap();
+		final Map<ResourceLocation, PartLinks.Links> partLinks = PartLinks.newMap();
+
+		/** One vehicle file's extras (each replacing whatever an earlier file with the same id had, so the definition and its extras always come from the same file). */
+		void read(ResourceLocation vehicleId, com.google.gson.JsonElement json) {
+			readDamageZones(vehicleId, json, this.zones);
+			BellyLandingOffsets.read(vehicleId, json, this.bellyOffsets);
+			StatusEffectChances.read(vehicleId, json, this.statusChances);
+			ElevatorParts.read(vehicleId, json, this.elevators);
+			RollSettings.read(vehicleId, json, this.rolls);
+			PartLinks.read(vehicleId, json, this.partLinks);
+		}
+
+		void apply() {
+			DamageZone.setAll(this.zones);
+			BellyLandingOffsets.setExplicit(this.bellyOffsets);
+			StatusEffectChances.setAll(this.statusChances);
+			ElevatorParts.setAll(this.elevators);
+			RollSettings.setAll(this.rolls);
+			PartLinks.setAll(this.partLinks);
+		}
+	}
+
 	@Override
 	public void onResourceManagerReload(ResourceManager manager) {
 		Map<ResourceLocation, VehicleDefinition> loaded = new HashMap<>();
+		Extras extras = new Extras();
 
 		for (Map.Entry<ResourceLocation, Resource> entry :
 				manager.listResources(DIRECTORY, id -> id.getPath().endsWith(SUFFIX)).entrySet()) {
@@ -47,7 +77,10 @@ public class VehicleDefinitionReloadListener implements SimpleSynchronousResourc
 				var json = VehicleJsonCompat.upgrade(JsonParser.parseReader(reader));
 				VehicleDefinition.CODEC.parse(JsonOps.INSTANCE, json)
 						.resultOrPartial(error -> LOGGER.error("Failed to parse vehicle '{}': {}", vehicleId, error))
-						.ifPresent(def -> loaded.put(vehicleId, def));
+						.ifPresent(def -> {
+							loaded.put(vehicleId, def);
+							extras.read(vehicleId, json);
+						});
 			} catch (Exception e) {
 				LOGGER.error("Failed to read vehicle definition {}", vehicleId, e);
 			}
@@ -55,9 +88,10 @@ public class VehicleDefinitionReloadListener implements SimpleSynchronousResourc
 
 		int fromResourcePacks = loaded.size();
 		int addonPackCount = AddonPaths.listSubdirectories(AddonPaths.getAddonsRoot()).size();
-		loadFromAddonsFolder(loaded);
+		loadFromAddonsFolder(loaded, extras);
 		int fromAddonsFolder = loaded.size() - fromResourcePacks;
 
+		extras.apply();
 		VehicleRegistry.setAll(loaded);
 		LOGGER.info("Loaded {} vehicle definition(s) ({} from tudursvehiclemod-addons/, {} addon pack(s) found)",
 				loaded.size(), fromAddonsFolder, addonPackCount);
@@ -68,22 +102,26 @@ public class VehicleDefinitionReloadListener implements SimpleSynchronousResourc
 	 * override order as reload(). World and server data packs are not visible this way.
 	 *
 	 * Used by a client connected to a remote server (dedicated, or someone else's LAN game): the server never sends its definitions,
-	 * so the client reads its own copy of the packs - see client.ClientDefinitions. Never throws. */
+	 * so the client reads its own copy of the packs - see client.ClientDefinitions. Never throws. Puts the extras in place (the damage
+	 * zones - on this client only for the debug view, client.debug.HitDetectionMeshDebugRenderer - and the rest) before the caller's
+	 * VehicleRegistry.setAll(). */
 	public static Map<ResourceLocation, VehicleDefinition> loadWithoutResourceManager() {
 		Map<ResourceLocation, VehicleDefinition> loaded = new HashMap<>();
+		Extras extras = new Extras();
 		for (var mod : com.example.tudursvehiclemod.compat.fabric.loader.api.FabricLoader.getInstance().getAllMods()) {
 			for (Path modRoot : mod.getRootPaths()) {
 				for (Path namespaceDir : AddonPaths.listSubdirectories(modRoot.resolve("data"))) {
-					loadVehiclesDir(namespaceDir.getFileName().toString(), namespaceDir.resolve(DIRECTORY), loaded);
+					loadVehiclesDir(namespaceDir.getFileName().toString(), namespaceDir.resolve(DIRECTORY), loaded, extras);
 				}
 			}
 		}
-		new VehicleDefinitionReloadListener().loadFromAddonsFolder(loaded);
+		loadFromAddonsFolder(loaded, extras);
+		extras.apply();
 		return loaded;
 	}
 
 	/** Reads data/&lt;namespace&gt;/vehicles/**.json from a plain directory (a mod root or an addon folder). Never throws. */
-	private static void loadVehiclesDir(String namespace, Path vehiclesDir, Map<ResourceLocation, VehicleDefinition> loaded) {
+	private static void loadVehiclesDir(String namespace, Path vehiclesDir, Map<ResourceLocation, VehicleDefinition> loaded, Extras extras) {
 		if (!Files.isDirectory(vehiclesDir)) {
 			return;
 		}
@@ -96,7 +134,10 @@ public class VehicleDefinitionReloadListener implements SimpleSynchronousResourc
 					var json = VehicleJsonCompat.upgrade(JsonParser.parseReader(reader));
 					VehicleDefinition.CODEC.parse(JsonOps.INSTANCE, json)
 							.resultOrPartial(error -> LOGGER.error("Failed to parse vehicle '{}' ({}): {}", vehicleId, jsonFile, error))
-							.ifPresent(def -> loaded.put(vehicleId, def));
+							.ifPresent(def -> {
+								loaded.put(vehicleId, def);
+								extras.read(vehicleId, json);
+							});
 				} catch (Exception e) {
 					LOGGER.error("Failed to read vehicle definition {}", jsonFile, e);
 				}
@@ -106,35 +147,23 @@ public class VehicleDefinitionReloadListener implements SimpleSynchronousResourc
 		}
 	}
 
-	/** See AddonPaths for the expected folder layout. Never throws. */
-	private void loadFromAddonsFolder(Map<ResourceLocation, VehicleDefinition> loaded) {
-		for (Path addonDir : AddonPaths.listSubdirectories(AddonPaths.getAddonsRoot())) {
-			Path dataDir = addonDir.resolve("data");
-			for (Path namespaceDir : AddonPaths.listSubdirectories(dataDir)) {
-				String namespace = namespaceDir.getFileName().toString();
-				Path vehiclesDir = namespaceDir.resolve(DIRECTORY);
-				if (!Files.isDirectory(vehiclesDir)) {
-					continue;
-				}
-				try (var files = Files.walk(vehiclesDir)) {
-					for (Path jsonFile : (Iterable<Path>) files.filter(p -> p.toString().endsWith(SUFFIX))::iterator) {
-						String relative = vehiclesDir.relativize(jsonFile).toString().replace('\\', '/');
-						String path = relative.substring(0, relative.length() - SUFFIX.length());
-						ResourceLocation vehicleId = new net.minecraft.resources.ResourceLocation(namespace, path);
+	/** A vehicle file's "damage_zones" (DamageZone) into zones - replacing whatever an earlier file with the same id had, so the definition and its zones always come from the same file. A malformed list is logged and left out (the vehicle still loads, without zones). */
+	private static void readDamageZones(ResourceLocation vehicleId, com.google.gson.JsonElement json, Map<ResourceLocation, java.util.List<DamageZone>> zones) {
+		zones.remove(vehicleId);
+		if (!json.isJsonObject() || !json.getAsJsonObject().has("damage_zones")) {
+			return;
+		}
+		DamageZone.CODEC.listOf().parse(JsonOps.INSTANCE, json.getAsJsonObject().get("damage_zones"))
+				.resultOrPartial(error -> LOGGER.error("Failed to parse damage_zones of vehicle '{}': {}", vehicleId, error))
+				.filter(list -> !list.isEmpty())
+				.ifPresent(list -> zones.put(vehicleId, java.util.List.copyOf(list)));
+	}
 
-						try (BufferedReader reader = Files.newBufferedReader(jsonFile, StandardCharsets.UTF_8)) {
-							var json = VehicleJsonCompat.upgrade(JsonParser.parseReader(reader));
-							VehicleDefinition.CODEC.parse(JsonOps.INSTANCE, json)
-									.resultOrPartial(error -> LOGGER.error(
-											"Failed to parse addon vehicle '{}' ({}): {}", vehicleId, jsonFile, error))
-									.ifPresent(def -> loaded.put(vehicleId, def));
-						} catch (Exception e) {
-							LOGGER.error("Failed to read addon vehicle definition {}", jsonFile, e);
-						}
-					}
-				} catch (Exception e) {
-					LOGGER.error("Failed to scan {}", vehiclesDir, e);
-				}
+	/** The loose tudursvehiclemod-addons/&lt;pack&gt;/data/&lt;namespace&gt;/vehicles/ folders (see AddonPaths for the layout), on top of what's loaded. Never throws. */
+	private static void loadFromAddonsFolder(Map<ResourceLocation, VehicleDefinition> loaded, Extras extras) {
+		for (Path addonDir : AddonPaths.listSubdirectories(AddonPaths.getAddonsRoot())) {
+			for (Path namespaceDir : AddonPaths.listSubdirectories(addonDir.resolve("data"))) {
+				loadVehiclesDir(namespaceDir.getFileName().toString(), namespaceDir.resolve(DIRECTORY), loaded, extras);
 			}
 		}
 	}

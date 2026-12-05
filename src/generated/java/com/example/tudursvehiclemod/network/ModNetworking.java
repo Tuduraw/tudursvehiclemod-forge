@@ -32,6 +32,14 @@ public class ModNetworking {
 				ServerPlayNetworking.send(handler.player, DefinitionFingerprintPayload.current());
 			}
 		});
+		// Vehicles beyond the entity range, for clients drawing them over an LOD mod's distant terrain (FarVehicleSync).
+		com.example.tudursvehiclemod.entity.FarVehicleSync.register();
+		// The server settings a client moves vehicles with (VehicleSpeedScaling): on joining, and to everyone whenever they change.
+		PayloadTypeRegistry.playS2C().register(ServerSettingsSyncPayload.ID, ServerSettingsSyncPayload.CODEC);
+		com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
+				com.example.tudursvehiclemod.entity.VehicleSpeedScaling.sendTo(handler.player));
+		com.example.tudursvehiclemod.compat.fabric.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(com.example.tudursvehiclemod.entity.VehicleSpeedScaling::onEndServerTick);
+		com.example.tudursvehiclemod.compat.fabric.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(com.example.tudursvehiclemod.entity.VehicleSpeedScaling::onServerStopped);
 		com.example.tudursvehiclemod.compat.fabric.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resourceManager, success) -> {
 			DefinitionFingerprintPayload payload = DefinitionFingerprintPayload.current();
 			for (var player : server.getPlayerList().getPlayers()) {
@@ -49,6 +57,9 @@ public class ModNetworking {
 		PayloadTypeRegistry.playC2S().register(AircraftOrientationInputPayload.ID, AircraftOrientationInputPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(HatchTogglePayload.ID, HatchTogglePayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(GearTogglePayload.ID, GearTogglePayload.CODEC);
+		PayloadTypeRegistry.playC2S().register(StandbyTogglePayload.ID, StandbyTogglePayload.CODEC);
+		PayloadTypeRegistry.playC2S().register(StatusRepairPayload.ID, StatusRepairPayload.CODEC);
+		PayloadTypeRegistry.playS2C().register(StatusEffectEventPayload.ID, StatusEffectEventPayload.CODEC);
 		PayloadTypeRegistry.playC2S().register(
 				com.example.tudursvehiclemod.network.DroneCenterConfigUpdatePayload.ID,
 				com.example.tudursvehiclemod.network.DroneCenterConfigUpdatePayload.CODEC);
@@ -188,6 +199,17 @@ public class ModNetworking {
 		tudursvehiclemod$onEffectiveVehicle(WingFoldTogglePayload.ID, AbstractVehicleEntity::tryToggleWingFold);
 
 		tudursvehiclemod$onEffectiveVehicle(GearTogglePayload.ID, AbstractVehicleEntity::toggleLandingGear);
+		// The status effect repair key: only from a player riding the vehicle (the repair needs them aboard, and their repair items).
+		ServerPlayNetworking.registerGlobalReceiver(StatusRepairPayload.ID, (payload, context) -> context.server().execute(() -> {
+			if (context.player().getVehicle() instanceof AbstractVehicleEntity vehicle) {
+				vehicle.tudursvehiclemod$getStatusEffects().requestManualRepair(context.player());
+			}
+		}));
+		tudursvehiclemod$onEffectiveVehicle(StandbyTogglePayload.ID, vehicle -> {
+			if (vehicle instanceof com.example.tudursvehiclemod.entity.AircraftEntity aircraft) {
+				aircraft.tudursvehiclemod$toggleStandby();
+			}
+		});
 
 		ServerPlayNetworking.registerGlobalReceiver(
 				com.example.tudursvehiclemod.network.DroneCenterConfigUpdatePayload.ID, (payload, context) ->

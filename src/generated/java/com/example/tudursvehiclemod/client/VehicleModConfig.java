@@ -26,8 +26,20 @@ public final class VehicleModConfig {
 	/** If true, skips ALL of this renderer's own distance/frustum culling checks entirely for this mod's own entities.. */
 	public boolean disableEntityRenderCulling = true;
 
+	/** Draws vehicles beyond the entity range - for use with an LOD mod (Distant Horizons and the like), so that vehicles show over its distant terrain as well (client.farvehicle.FarVehicleProxies). The server has to allow it too (farVehicleSyncEnabled in its own config). Off by default. */
+	public boolean renderFarVehicles = false;
+
+	/** How far (blocks) far vehicles are drawn, when renderFarVehicles is on; the server may cap it lower. */
+	public int farVehicleRenderDistance = 2048;
+
 	/** Whether VehicleHud still draws in third-person view (default true, matching pre-existing behavior); first person is unaffected either way. */
 	public boolean showHudInThirdPerson = true;
+
+	/** Status effects (fire, flooding, engine failure, fuel leak) caused, worsened or repaired on the vehicle you're in are told in chat (default true). The answers to the repair key are always shown above the hotbar. */
+	public boolean statusEffectChatNotification = true;
+
+	/** The vehicle's status effects are listed on the HUD, at the top left of the screen (default true) - unless its HUD script shows them itself (any status_ variable - client.hud.HudVariables). */
+	public boolean showStatusEffectHud = true;
 
 	/** Switches this mod's own vehicle rendering between two vertex-submission modes.
 	 *
@@ -139,29 +151,20 @@ public final class VehicleModConfig {
 	public int translucencyDitherMaxTextureSize = 2048;
 
 	public static VehicleModConfig load() {
-		if (Files.exists(CONFIG_PATH)) {
-			try (Reader reader = Files.newBufferedReader(CONFIG_PATH, StandardCharsets.UTF_8)) {
-				VehicleModConfig loaded = GSON.fromJson(reader, VehicleModConfig.class);
-				if (loaded != null) {
-					return loaded;
-				}
-			} catch (IOException | RuntimeException ignored) {
-				// Malformed or unreadable.
-			}
+		// A file from an older version gets the settings added since then, with their defaults (ConfigFiles.load()).
+		VehicleModConfig loaded = com.example.tudursvehiclemod.ConfigFiles.load(CONFIG_PATH, GSON, VehicleModConfig.class);
+		if (loaded != null) {
+			return loaded;
 		}
+		// Missing, malformed or unreadable - defaults.
 		VehicleModConfig defaults = new VehicleModConfig();
 		defaults.save();
 		return defaults;
 	}
 
 	public void save() {
-		try {
-			Files.createDirectories(CONFIG_PATH.getParent());
-			try (Writer writer = Files.newBufferedWriter(CONFIG_PATH, StandardCharsets.UTF_8)) {
-				GSON.toJson(this, writer);
-			}
-		} catch (IOException ignored) {
-			// Not being able to write the config is not worth crashing over.
-		}
+		// Keeps settings in the file this version doesn't know (ConfigFiles.save()).
+		com.example.tudursvehiclemod.ConfigFiles.save(CONFIG_PATH, GSON, this);
 	}
+
 }

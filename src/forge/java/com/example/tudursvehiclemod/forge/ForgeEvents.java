@@ -84,6 +84,12 @@ public final class ForgeEvents {
 						.onPlayReady(player.connection, null, player.getServer());
 			}
 		});
+		forgeBus.addListener((net.minecraftforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent e) -> {
+			if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player && player.connection != null) {
+				com.example.tudursvehiclemod.compat.fabric.fabric.api.networking.v1.ServerPlayConnectionEvents.DISCONNECT.invoker()
+						.onPlayDisconnect(player.connection, player.getServer());
+			}
+		});
 		// Fired with no player after /reload (and once per player on login - that case is the JOIN above).
 		forgeBus.addListener((net.minecraftforge.event.OnDatapackSyncEvent e) -> {
 			if (e.getPlayer() == null) {

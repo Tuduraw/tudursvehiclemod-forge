@@ -6,7 +6,8 @@
   "refmap": "tudursvehiclemod.refmap.json",
   "mixins": [
     "ExplosionKnockbackForgeMixin",
-    "BlockEntityLoadForgeMixin"
+    "BlockEntityLoadForgeMixin",
+    "ScaledExplosionForgeMixin"
   ],
   "client": [
     "client.LivingEntityRendererForgeMixin",

@@ -26,3 +26,4 @@ forge*changelog.txt
 
 # tools/port work folder (migration output, patch base)
 .port
+/mcmodsrepo/
